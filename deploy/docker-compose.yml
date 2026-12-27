@@ -24,6 +24,7 @@ services:
       CHOREGOS_SESSION_SECRET: "${CHOREGOS_SESSION_SECRET:?required}"
       CHOREGOS_OIDC_CLIENT_SECRET: "${CHOREGOS_OIDC_CLIENT_SECRET:?required}"
       CHOREGOS_LOCAL_PASSWORD: "${CHOREGOS_LOCAL_PASSWORD:?required}"
+      CHOREGOS_API_TOKEN: "${CHOREGOS_API_TOKEN:-}"
     healthcheck:
       test: [CMD, /usr/local/bin/choregos, healthz, --url, "http://127.0.0.1:8095/healthz"]
       interval: 30s

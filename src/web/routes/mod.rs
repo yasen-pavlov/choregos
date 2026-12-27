@@ -1,6 +1,7 @@
 //! Page, partial, action, SSE, health, and asset handlers.
 
 pub(crate) mod actions;
+pub(crate) mod api;
 pub(crate) mod chrome;
 pub(crate) mod cockpit;
 pub(crate) mod config;

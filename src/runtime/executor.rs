@@ -1,10 +1,14 @@
-use super::{ha::Ha, mqtt::Mqtt, webos, wol};
+use super::{
+    ha::Ha,
+    mqtt::{Mqtt, PressSend},
+    webos, wol,
+};
 #[cfg(test)]
 use crate::action::IdentifyQueries;
 use crate::{
     action::Action,
     config::{Config, TvOffConfig, WakeConfig},
-    state::Mode,
+    state::{Mode, PressError},
 };
 use std::sync::{
     Arc,
@@ -17,13 +21,28 @@ pub struct Executor {
     pub active: Arc<AtomicBool>,
 }
 impl Executor {
-    fn permits(&self, action: &Action, config: &Config) -> bool {
-        let mode = if self.active.load(Ordering::Acquire) {
+    pub(super) fn mode(&self, config: &Config) -> Mode {
+        if self.active.load(Ordering::Acquire) {
             config.mode
         } else {
             Mode::Shadow
-        };
-        if suppressed(mode, action) {
+        }
+    }
+
+    pub(super) fn press_frame(
+        &self,
+        config: &Config,
+        to: u8,
+        data: &[u8],
+    ) -> Result<Option<PressSend>, PressError> {
+        if self.mode(config) == Mode::Shadow {
+            return Err(PressError::Shadow);
+        }
+        Ok(self.mqtt.send_press_frame(to, data))
+    }
+
+    fn permits(&self, action: &Action, config: &Config) -> bool {
+        if suppressed(self.mode(config), action) {
             tracing::info!(action = %serde_json::to_string(action).expect("serializable action"), "would: execute action");
             false
         } else {

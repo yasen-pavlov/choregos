@@ -1055,3 +1055,100 @@ All `*View` structs are plain `Clone + Serialize` data (no `Instant`s; use
 - Runtime adapters (`mqtt`, `bridge/*`, `ha`, `wol`): thin; tested with a local broker (`rumqttd` in-process) and a fake HA websocket server in tests where cheap, otherwise exercised by the lead's smoke run against the real stack in shadow mode. Bridge codecs are unit-tested per kind on raw payloads (status/boot transitions, seq dedupe and gaps, id correlation and expiry, every `tx` status, rejected/local/err/line events, telemetry) and replayed through `bridge::Correlation` from trace lines so live and replay cannot diverge; `fixtures/aether-*.jsonl` are real captures from the board on the reference bus.
 - Web: handler tests with `axum::body` + a fake `AppState` for the pages; auth middleware tests (unauthenticated → redirect, local login happy path, CSRF rejection).
 - No tests of wiring/copies; coverage target on new code ≥ 80 % honestly.
+
+## 10. Machine API
+
+Enable `/api/v1/` with the environment-only `CHOREGOS_API_TOKEN`. A nonempty
+value must be at least 32 visible ASCII bytes (`0x21`–`0x7E`); otherwise
+startup fails. When unset or empty, the routes do not exist: `/api/v1/*`
+gets the application's ordinary unknown-path response (404 for GET and HEAD;
+other methods follow the same fallback as any other unknown path).
+
+Require `Authorization: Bearer <token>` with constant-time comparison before
+method dispatch or reading the body. The API does not read or set UI session
+cookies and is outside CSRF middleware. Bad credentials yield 401
+`unauthorized` with `WWW-Authenticate: Bearer`; warn once without logging the
+token or request body. For an authorized caller, unknown paths get 404
+`not_found` and unsupported methods on known paths get 405 `method_not_allowed`
+with `Allow`. Paths match literally: a doubled slash, a trailing slash or a
+percent-encoded spelling of a route is an unknown path. API responses include
+`Cache-Control: no-store`; the request log uses the matched route or
+`/api/v1/*`, never the raw path or query. A path that only resembles the prefix
+(another letter case, repeated slashes, percent-encoding) is logged as `/api/*`.
+The JSON error format applies to requests the HTTP parser accepts.
+
+- `GET /api/v1/state` returns `mode`, `warming`, `bridge_online`, `active_role`
+  (configured role or `null`), and `roles` with `role`, `name`, `power` (`on` or
+  `off`) and `logical_address` (bound address or `null`). It reads the existing
+  snapshot, including in shadow mode and while warming. A snapshot always
+  exists, even before the runtime attaches.
+- `POST /api/v1/press` accepts `application/json`, at most 1 KiB:
+  `{"key":"down","role":"streamer"}`. Send exactly one well-formed
+  `Content-Type` field; media type parameters are accepted. `role` may be
+  omitted; other fields are refused. Success is
+  `{"role":"streamer","key":"down","pressed":"ack","released":"ack"}`.
+
+The runtime checks eligibility and captures the active source's address without
+yielding. It sends `44 <code>` and waits for the correlated result. On `nack` or
+`rejected` it does not release; on `ack` or an uncertain result it sends `45` to
+the captured address, and retries the release once if not acknowledged. Report
+the last release attempt. An uncertain press may have reached the device; a
+release prevents a held key. If the first release cannot be handed to the
+transport, retry once after one bridge correlation window. The executor
+guards shadow mode on every send: switching to shadow suppresses an unsent
+release (`not_sent`), with no wait when shadow or a changed bridge prevents the
+send. If the room is switched off mid-press without switching to shadow, the
+release may follow Standby.
+
+A caller disconnect does not cancel the sequence. On orderly shutdown, if a
+press is still in flight and no release has been handed to MQTT, try one
+release before flushing the trace. Do not send another release if one is
+already awaiting its result. Reply `send_failed`: `pressed` is the known
+status or `timeout`; `released` is `timeout` if a release was handed to MQTT
+and its result is unknown, or `not_sent` if shadow, a changed bridge or
+unavailable transport prevented the handoff.
+
+Presses neither change role state nor append a decision; the trace records
+the sends and bridge outcomes on the ordinary bus path. Frame statuses are
+`ack`, `nack`, `busy`, `arb_lost`, `line_error`, `rejected`, `timeout` and
+`not_sent`. A timeout uses the bridge's existing correlation window.
+
+After authentication, refusals are checked in order; errors contain `error`
+and a one-sentence `message`, plus the indicated fields:
+
+| HTTP | `error` | Reason |
+| --- | --- | --- |
+| 400 | `bad_request` | Invalid body or key not on the allowlist. |
+| 503 | `unavailable` | Runtime unattached or bridge offline. |
+| 409 | `unsupported` | Tasmota may reply with `Done` rather than a correlated frame result. |
+| 409 | `shadow` | Shadow never sends machine keys. |
+| 409 | `not_ready` | Warming, resyncing, or the active role has no verified address. |
+| 409 | `no_active_source` | No role is currently active. |
+| 409 | `not_active` | The requested role is not the active source; include `active_role`. |
+| 409 | `busy` | Another press is in flight; do not queue this press. |
+| 502 | `send_failed` | Either frame was not acknowledged; include `role`, `key`, `pressed` and `released`. |
+
+The case-sensitive allowlist uses CEC 1.4 User Control Codes:
+
+| Key | Hex | Key | Hex |
+| --- | --- | --- | --- |
+| `select` | `00` | `number_0` … `number_9` | `20` … `29` |
+| `up` | `01` | `enter` | `2B` |
+| `down` | `02` | `clear` | `2C` |
+| `left` | `03` | `channel_up` | `30` |
+| `right` | `04` | `channel_down` | `31` |
+| `root_menu` | `09` | `display_information` | `35` |
+| `setup_menu` | `0A` | `play` | `44` |
+| `contents_menu` | `0B` | `stop` | `45` |
+| `favorite_menu` | `0C` | `pause` | `46` |
+| `exit` | `0D` | `rewind` | `48` |
+| `f1_blue` | `71` | `fast_forward` | `49` |
+| `f2_red` | `72` | `forward` | `4B` |
+| `f3_green` | `73` | `backward` | `4C` |
+| `f4_yellow` | `74` | | |
+
+There is no raw-code input. Power (`40`, `6B`–`6D`) remains under engine policy;
+volume and mute (`41`–`43`, `65`, `66`) have a separate forwarding path. Input
+selection (`34`, `69`) and operand-taking functions (`60`–`68`, `6A`) are not
+remote keys exposed by this API. Sending only to the active source keeps a
+key such as Pause from letting a displaced player steal the input.

@@ -112,6 +112,7 @@ impl AppState {
         let auth = AuthConfig {
             public_url: config.web.public_url.clone(),
             session_secret: config.secrets.session_secret.clone(),
+            api_token: config.secrets.api_token.clone(),
             oidc: OidcAuthConfig {
                 issuer: config.web.oidc.issuer.clone(),
                 client_id: config.web.oidc.client_id.clone(),
@@ -171,6 +172,37 @@ impl AppState {
             .await
             .map_err(|_| CommandError::Unavailable)?;
         result.await.map_err(|_| CommandError::Unavailable)?
+    }
+
+    /// Presses a named machine-API key on the engine's active source. If `role`
+    /// is given it must still be active when the engine authorizes the press.
+    /// This does not authenticate the caller. Dropping the future after dispatch
+    /// does not cancel the press or its release.
+    pub async fn press_key(
+        &self,
+        key: &str,
+        role: Option<&str>,
+    ) -> Result<PressResult, PressError> {
+        let key = crate::cec::keys::key_by_name(key).ok_or(PressError::BadRequest)?;
+        let sender = self
+            .inner
+            .runtime
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or(PressError::Unavailable)?;
+        let (reply, result) = tokio::sync::oneshot::channel();
+        sender
+            .send(crate::runtime::Input::Request(
+                crate::runtime::Request::PressKey {
+                    key,
+                    role: role.map(str::to_owned),
+                    reply,
+                },
+            ))
+            .await
+            .map_err(|_| PressError::Unavailable)?;
+        result.await.map_err(|_| PressError::Unavailable)?
     }
 
     pub fn config_text(&self) -> String {
@@ -351,6 +383,65 @@ pub enum CommandError {
     Config(#[from] ConfigError),
 }
 
+/// Per-frame outcome. Serializes as the machine API's lower-snake-case status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PressFrameStatus {
+    Ack,
+    Nack,
+    Busy,
+    ArbLost,
+    LineError,
+    Rejected,
+    /// The bridge did not report a correlated result within its send window.
+    Timeout,
+    /// This frame was skipped or was not accepted by the local send lane.
+    NotSent,
+}
+
+/// Machine API response fields, also used in a `send_failed` response.
+/// `released` is the outcome of the last attempt if the release was retried.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PressResult {
+    pub role: String,
+    pub key: &'static str,
+    pub pressed: PressFrameStatus,
+    pub released: PressFrameStatus,
+}
+
+/// Refusals from the machine API core, in evaluation order. The web layer
+/// handles authentication and malformed JSON before calling `press_key`.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PressError {
+    /// 400 `bad_request`.
+    #[error("The key name is not allowed.")]
+    BadRequest,
+    /// 503 `unavailable`.
+    #[error("The runtime or bridge is unavailable.")]
+    Unavailable,
+    /// 409 `unsupported`.
+    #[error("The configured bridge cannot report frame results.")]
+    Unsupported,
+    /// 409 `shadow`.
+    #[error("Key presses are disabled in shadow mode.")]
+    Shadow,
+    /// 409 `not_ready`.
+    #[error("The bridge is warming, resyncing, or the active source has no verified address.")]
+    NotReady,
+    /// 409 `no_active_source`.
+    #[error("There is no active source.")]
+    NoActiveSource,
+    /// 409 `not_active`, with `active_role` as an extra field.
+    #[error("The requested role is not the active source.")]
+    NotActive { active_role: String },
+    /// 409 `busy`.
+    #[error("Another key press is in progress.")]
+    Busy,
+    /// 502 `send_failed`, with all four result fields included.
+    #[error("The press or release was not acknowledged.")]
+    SendFailed(PressResult),
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Health {
     pub mqtt_connected: bool,
@@ -364,6 +455,7 @@ pub struct Health {
 pub struct AuthConfig {
     pub public_url: String,
     pub session_secret: Secret,
+    pub api_token: Option<Secret>,
     pub oidc: OidcAuthConfig,
     pub local_login: LocalAuthConfig,
 }

@@ -113,6 +113,7 @@ async fn identity_and_resync_rows_survive_ring_state_trace_and_extraction_in_sha
         )),
         last_identities: None,
         decisions_dirty: false,
+        press: None,
     };
     runtime.engine.handle(
         Event::Frame(Frame::from_hex(12, 15, "84610004").unwrap()),

@@ -17,15 +17,15 @@ fn wall() -> DateTime<Utc> {
 }
 fn setup() -> (Engine, Instant) {
     let now = Instant::now();
-    let mut engine = Engine::new(
-        Config::parse(include_str!("../choregos.example.toml")).unwrap(),
-        now - Duration::from_secs(5),
-        vec![],
-        1,
-    );
+    let config = Config::parse(include_str!("../choregos.example.toml")).unwrap();
+    (setup_at(config, now), now)
+}
+fn setup_at(config: Config, now: Instant) -> Engine {
+    let start = now - Duration::from_secs(5);
+    let mut engine = Engine::new(config, start, vec![], 1);
     // Ordinary behavior tests begin outside the startup resync guard.
-    engine.handle(Event::BridgeOnline, now - Duration::from_secs(5), wall());
-    (engine, now)
+    engine.handle(Event::BridgeOnline, start, wall());
+    engine
 }
 fn frame(engine: &mut Engine, now: Instant, from: u8, to: u8, data: &str) -> Vec<Action> {
     engine.handle(
@@ -39,6 +39,105 @@ fn identify_atv(engine: &mut Engine, now: Instant) {
     frame(engine, now, 4, 15, "870010FA");
     frame(engine, now, 4, 0, "474170706C65205456");
 }
+#[test]
+fn machine_key_echoes_match_a_tick_with_and_without_due_decisions() {
+    use choregos::cec::keys::key_by_name;
+
+    let now = Instant::now();
+    let config = Config::parse(include_str!("../choregos.example.toml")).unwrap();
+    let due = now + Duration::from_millis(config.timing.takeover_settle_ms);
+    let ready = || {
+        let mut engine = setup_at(config.clone(), now);
+        identify_atv(&mut engine, now);
+        frame(&mut engine, now, 4, 15, "822100");
+        assert_eq!(engine.intent.active_role.as_deref(), Some("streamer"));
+        engine
+    };
+    for (name, code) in [
+        ("select", 0x00),
+        ("up", 0x01),
+        ("down", 0x02),
+        ("left", 0x03),
+        ("right", 0x04),
+        ("root_menu", 0x09),
+        ("setup_menu", 0x0a),
+        ("contents_menu", 0x0b),
+        ("favorite_menu", 0x0c),
+        ("exit", 0x0d),
+        ("number_0", 0x20),
+        ("number_1", 0x21),
+        ("number_2", 0x22),
+        ("number_3", 0x23),
+        ("number_4", 0x24),
+        ("number_5", 0x25),
+        ("number_6", 0x26),
+        ("number_7", 0x27),
+        ("number_8", 0x28),
+        ("number_9", 0x29),
+        ("enter", 0x2b),
+        ("clear", 0x2c),
+        ("channel_up", 0x30),
+        ("channel_down", 0x31),
+        ("display_information", 0x35),
+        ("play", 0x44),
+        ("stop", 0x45),
+        ("pause", 0x46),
+        ("rewind", 0x48),
+        ("fast_forward", 0x49),
+        ("forward", 0x4b),
+        ("backward", 0x4c),
+        ("f1_blue", 0x71),
+        ("f2_red", 0x72),
+        ("f3_green", 0x73),
+        ("f4_yellow", 0x74),
+    ] {
+        let key = key_by_name(name).unwrap();
+        assert_eq!((key.name(), key.code()), (name, code));
+        for data in [format!("44{:02X}", key.code()), "45".into()] {
+            let (mut echoed, mut ticked) = (ready(), ready());
+            let bridge = echoed.bus.bridge;
+            for (at, is_due) in [(now, false), (due, true)] {
+                let actions = ticked.handle(Event::Tick, at, wall());
+                if is_due {
+                    assert!(
+                        ticked
+                            .decisions
+                            .iter()
+                            .any(|row| row.reason == "takeover_settled")
+                    );
+                } else {
+                    assert!(ticked.decisions.is_empty());
+                }
+
+                assert_eq!(frame(&mut echoed, at, bridge, 4, &data), actions, "{data}");
+                assert_eq!(echoed.roles.len(), ticked.roles.len(), "{data}");
+                for (role, expected) in &ticked.roles {
+                    let actual = &echoed.roles[role];
+                    assert_eq!(actual.power, expected.power, "{data}: {role}");
+                    assert_eq!(actual.last_event, expected.last_event, "{data}: {role}");
+                    assert_eq!(actual.direct, expected.direct, "{data}: {role}");
+                    assert_eq!(actual.on_since, expected.on_since, "{data}: {role}");
+                }
+                assert_eq!(echoed.identity.roles, ticked.identity.roles, "{data}");
+                assert!(!echoed.bus.entries.contains_key(&bridge), "{data}");
+                assert_eq!(echoed.intent, ticked.intent, "{data}");
+                assert_eq!(
+                    serde_json::to_value(&echoed.decisions).unwrap(),
+                    serde_json::to_value(&ticked.decisions).unwrap(),
+                    "{data}"
+                );
+                assert_eq!(
+                    serde_json::to_value(&echoed.verdicts).unwrap(),
+                    serde_json::to_value(&ticked.verdicts).unwrap(),
+                    "{data}"
+                );
+                assert_eq!(echoed.next_decision_id, ticked.next_decision_id, "{data}");
+                assert_eq!(echoed.next_deadline(), ticked.next_deadline(), "{data}");
+            }
+        }
+    }
+}
+
 fn service(action: &Action, wanted: &str) -> bool {
     matches!(action, Action::HaCall { service, .. } if service == wanted)
 }

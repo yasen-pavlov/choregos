@@ -29,6 +29,12 @@ pub struct Mqtt {
     connected: Arc<AtomicBool>,
     ingress: Arc<Mutex<Correlation>>,
 }
+
+pub(super) struct PressSend {
+    pub(super) id: String,
+    pub(super) deadline: tokio::time::Instant,
+}
+
 enum Setup {
     Subscribe(String),
     Publish(String, String),
@@ -36,21 +42,55 @@ enum Setup {
 impl Mqtt {
     #[cfg(test)]
     pub(crate) fn test_transport(connected: bool, capacity: usize) -> (Self, rumqttc::EventLoop) {
+        Self::test_bridge_transport(
+            BridgeConfig::Tasmota {
+                topic: "fake_bridge".into(),
+                logical_address: 0,
+            },
+            connected,
+            capacity,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_bridge_transport(
+        bridge: BridgeConfig,
+        connected: bool,
+        capacity: usize,
+    ) -> (Self, rumqttc::EventLoop) {
         let (client, eventloop) =
             AsyncClient::new(MqttOptions::new("fake", "127.0.0.1", 1883), capacity);
         (
             Self {
                 client,
-                bridge: BridgeConfig::Tasmota {
-                    topic: "fake_bridge".into(),
-                    logical_address: 0,
-                },
+                bridge,
                 connected: Arc::new(AtomicBool::new(connected)),
                 ingress: Arc::new(Mutex::new(Correlation::default())),
             },
             eventloop,
         )
     }
+    #[cfg(test)]
+    pub(super) fn test_ingress(
+        &self,
+        config: &Config,
+        entry: super::trace::TraceEntry,
+    ) -> Option<Input> {
+        let super::trace::TraceEntry::AetherBus { node, payload } = entry else {
+            panic!("expected an aether bus event");
+        };
+        self.receive(
+            config,
+            &format!("aether/{node}/bus"),
+            &serde_json::to_vec(&payload).unwrap(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_set_connected(&self, connected: bool) {
+        self.connected.store(connected, Ordering::Release);
+    }
+
     pub(crate) fn start(
         config: &Config,
         tx: mpsc::Sender<Input>,
@@ -108,14 +148,7 @@ impl Mqtt {
                         }
                     }
                     Ok(Event::Incoming(Incoming::Publish(p))) => {
-                        let input = {
-                            let mut outstanding = transport
-                                .ingress
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            decode(&config, &p.topic, &p.payload, &mut outstanding)
-                        };
-                        if let Some(input) = input
+                        if let Some(input) = transport.receive(&config, &p.topic, &p.payload)
                             && tx.send(input).await.is_err()
                         {
                             break;
@@ -159,6 +192,14 @@ impl Mqtt {
         });
         (adapter, task)
     }
+    fn receive(&self, config: &Config, topic: &str, payload: &[u8]) -> Option<Input> {
+        let mut outstanding = self
+            .ingress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        decode(config, topic, payload, &mut outstanding)
+    }
+
     fn publish(&self, topic: String, retain: bool, payload: String) -> bool {
         let _guard = self
             .ingress
@@ -193,12 +234,25 @@ impl Mqtt {
         true
     }
     pub fn send(&self, to: u8, data: &[u8]) -> Option<Option<String>> {
+        self.send_frame("s-", to, data)
+    }
+
+    pub(super) fn send_press_frame(&self, to: u8, data: &[u8]) -> Option<PressSend> {
+        if !matches!(self.bridge, BridgeConfig::Aether { .. }) {
+            return None;
+        }
+        let id = self.send_frame(bridge::PRESS_ID_PREFIX, to, data)??;
+        let deadline = tokio::time::Instant::now() + bridge::AETHER_SEND_WINDOW;
+        Some(PressSend { id, deadline })
+    }
+
+    fn send_frame(&self, id_prefix: &str, to: u8, data: &[u8]) -> Option<Option<String>> {
         let mut correlation = self
             .ingress
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let counter = SEND_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let (topic, payload, id) = bridge::publish_send(&self.bridge, counter, to, data);
+        let (topic, payload, id) = bridge::publish_send(&self.bridge, counter, id_prefix, to, data);
         if !self.publish_locked(topic, false, payload) {
             return None;
         }

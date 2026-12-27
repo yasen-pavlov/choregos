@@ -147,6 +147,7 @@ presence = "poll"
 bind = "0.0.0.0:8095"
 public_url = "https://choregos.example.com"
 # session secret: env CHOREGOS_SESSION_SECRET (≥32 bytes)
+# machine API: optional env CHOREGOS_API_TOKEN (≥32 visible ASCII bytes; unset or empty disables it)
 [web.oidc]
 issuer = "https://auth.example.com/application/o/choregos/"
 client_id = "choregos"

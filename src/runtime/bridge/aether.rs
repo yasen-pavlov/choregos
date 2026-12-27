@@ -1,9 +1,9 @@
-use super::{Decoded, HostTx, Incoming, SendKey};
+use super::{AETHER_SEND_WINDOW, Decoded, HostTx, Incoming, PRESS_ID_PREFIX, SendKey};
 use crate::{
     cec::Frame,
     engine::{Event, SendStatus},
     runtime::trace::TraceEntry,
-    state::BridgeTelemetry,
+    state::{BridgeTelemetry, PressFrameStatus},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -65,7 +65,7 @@ impl Correlation {
 impl Correlation {
     pub fn record(&mut self, id: String, to: u8, data: Vec<u8>, now: Instant) {
         self.pending
-            .retain(|_, (_, _, at)| now.saturating_duration_since(*at) < Duration::from_secs(5));
+            .retain(|_, (_, _, at)| now.saturating_duration_since(*at) < AETHER_SEND_WINDOW);
         if self.pending.len() >= 64
             && let Some(oldest) = self
                 .pending
@@ -229,7 +229,7 @@ impl Correlation {
             return;
         };
         self.pending
-            .retain(|_, (_, _, at)| now.saturating_duration_since(*at) < Duration::from_secs(5));
+            .retain(|_, (_, _, at)| now.saturating_duration_since(*at) < AETHER_SEND_WINDOW);
         let Some((id, (to, data, _))) = self.pending.remove_entry(id) else {
             tracing::debug!(id, "unknown or expired aether send outcome");
             unanswered(decoded);
@@ -238,7 +238,21 @@ impl Correlation {
         if status == Some("rejected") {
             tracing::warn!(id = id.as_str(), reason = ?payload.get("reason"), "aether rejected send");
         }
+        let machine_press = id.starts_with(PRESS_ID_PREFIX);
         decoded.result_for = Some(SendKey::Id(id));
+        if machine_press {
+            decoded.press_result = match status {
+                Some("ack") => Some(PressFrameStatus::Ack),
+                Some("nack") => Some(PressFrameStatus::Nack),
+                Some("arb_lost") => Some(PressFrameStatus::ArbLost),
+                Some("line_error") => Some(PressFrameStatus::LineError),
+                Some("busy") => Some(PressFrameStatus::Busy),
+                Some("rejected") => Some(PressFrameStatus::Rejected),
+                _ => None,
+            };
+            unanswered(decoded);
+            return;
+        }
         let status = match status {
             Some("ack") => SendStatus::Ack,
             Some("nack") => SendStatus::Nack,

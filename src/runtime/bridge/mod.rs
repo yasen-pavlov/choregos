@@ -3,9 +3,19 @@ mod aether;
 mod tasmota;
 
 use super::trace::TraceEntry;
-use crate::{cec::Frame, config::BridgeConfig, engine::Event, state::BridgeTelemetry};
+use crate::{
+    cec::Frame,
+    config::BridgeConfig,
+    engine::Event,
+    state::{BridgeTelemetry, PressFrameStatus},
+};
 use serde_json::Value;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+pub(super) const AETHER_SEND_WINDOW: Duration = Duration::from_secs(5);
+// The trace retains this namespace in the normal send id, so replay can keep
+// machine results out of engine policy just as the live bridge decoder does.
+pub(super) const PRESS_ID_PREFIX: &str = "p-";
 
 #[derive(Default)]
 pub struct Decoded {
@@ -15,8 +25,10 @@ pub struct Decoded {
     pub local: Vec<Frame>,
     pub bus: Option<String>,
     /// The recorded send this bridge outcome consumed, whether or not it yields a
-    /// `SendResult` (a stock Tasmota reply, an aether rejection). Display metadata only.
+    /// `SendResult` (a stock Tasmota reply, an aether rejection or machine press).
     pub result_for: Option<SendKey>,
+    /// A correlated outcome in the machine namespace, never an engine input.
+    pub(super) press_result: Option<PressFrameStatus>,
     /// An aether host transmission that yields no `SendResult` (unknown or expired id, no
     /// id, rejected, unknown status), as it appeared on the wire. Display metadata only;
     /// boxed because it is rare and `Decoded` travels inside the runtime's input enum.
@@ -133,6 +145,7 @@ pub fn decode(config: &BridgeConfig, topic: &str, payload: &[u8]) -> Option<Inco
 pub fn publish_send(
     config: &BridgeConfig,
     counter: u64,
+    id_prefix: &str,
     to: u8,
     data: &[u8],
 ) -> (String, String, Option<String>) {
@@ -144,7 +157,7 @@ pub fn publish_send(
             None,
         ),
         BridgeConfig::Aether { node, .. } => {
-            let id = format!("s-{counter}");
+            let id = format!("{id_prefix}{counter}");
             (
                 format!("aether/{node}/tx"),
                 serde_json::json!({"id":id,"to":to,"data":data}).to_string(),

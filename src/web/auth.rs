@@ -11,7 +11,7 @@ use axum::{
     Form,
     body::Body,
     extract::{FromRequestParts, Query, Request, State},
-    http::{HeaderValue, Method, StatusCode, header, request::Parts},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header, request::Parts},
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
 };
@@ -29,6 +29,7 @@ use tower_sessions::{Session, cookie::Key};
 
 use super::{
     WebError, WebState, render,
+    routes::api::ApiError,
     view::{self, Layout},
 };
 use crate::{config::Secret, state::AuthConfig};
@@ -467,6 +468,37 @@ pub(crate) async fn require_login(
         return Ok(response);
     }
     Ok(Redirect::to("/login").into_response())
+}
+
+/// The machine API's only credential: `Authorization: Bearer <token>`. Runs before the body
+/// is read and never looks at the session. The presented value is not logged.
+pub(crate) async fn require_bearer(
+    State(token): State<Secret>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let authorized = bearer(request.headers())
+        .is_some_and(|supplied| constant_time_eq(supplied, token.expose().as_bytes()));
+    if !authorized {
+        tracing::warn!("machine API request refused: no valid bearer token");
+        return ApiError::Unauthorized.into_response();
+    }
+    next.run(request).await
+}
+
+/// The credentials of the one `Authorization` header, if it uses the Bearer scheme.
+fn bearer(headers: &HeaderMap) -> Option<&[u8]> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return None;
+    };
+    let (scheme, rest) = value.as_bytes().split_at_checked(b"Bearer".len())?;
+    if !scheme.eq_ignore_ascii_case(b"Bearer") {
+        return None;
+    }
+    // One or more spaces separate the scheme from the token.
+    let spaces = rest.iter().take_while(|byte| **byte == b' ').count();
+    (spaces > 0).then(|| &rest[spaces..])
 }
 
 /// Every state-changing request must carry the session's token, as the `X-CSRF-Token`
