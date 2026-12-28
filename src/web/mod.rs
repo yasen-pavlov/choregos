@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use axum::{
     Router,
-    extract::Request,
+    extract::{OriginalUri, Request},
     http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -25,7 +25,7 @@ use tower_sessions::{
 };
 
 use self::session_store::BoundedStore;
-use crate::state::AppState;
+use crate::{config::Secret, state::AppState};
 
 pub(crate) const HTMX_JS: &str = "htmx-2.0.11.min.js";
 pub(crate) const HTMX_SSE_JS: &str = "htmx-ext-sse-2.2.4.min.js";
@@ -33,6 +33,9 @@ pub(crate) const HTMX_SSE_JS: &str = "htmx-ext-sse-2.2.4.min.js";
 pub(crate) const RECORDER_JS: &str = "recorder-2.js";
 pub(crate) const STYLESHEET: &str = "choregos.css";
 
+const API_PREFIX: &str = "/api/v1";
+const API_STATE: &str = "/api/v1/state";
+const API_PRESS: &str = "/api/v1/press";
 const SESSION_COOKIE: &str = "choregos_session";
 const SESSION_IDLE_DAYS: i64 = 7;
 const ANONYMOUS_IDLE_MINUTES: i64 = 15;
@@ -123,22 +126,93 @@ pub fn router(state: AppState) -> Router {
         .layer(sessions)
         .with_state(web);
 
-    Router::new()
+    let mut app = Router::new()
         .route("/healthz", get(routes::healthz))
         .route("/static/{file}", get(routes::asset))
-        .with_state(state)
-        .merge(session_routes)
-        .layer(middleware::from_fn(security_headers))
-        .layer(
-            // Path only: query strings carry OIDC authorization codes.
-            TraceLayer::new_for_http().make_span_with(|request: &Request| {
-                tracing::info_span!(
-                    "http",
-                    method = %request.method(),
-                    path = %request.uri().path(),
-                )
-            }),
-        )
+        .with_state(state.clone())
+        .merge(session_routes);
+    // Without a token the group does not exist, so its paths are unknown paths like any other.
+    if let Some(token) = state.auth().api_token.clone() {
+        app = app.nest_service(API_PREFIX, machine_api(state, token));
+    }
+    app.layer(middleware::from_fn(security_headers)).layer(
+        // No query strings: they carry OIDC authorization codes.
+        TraceLayer::new_for_http().make_span_with(|request: &Request| {
+            tracing::info_span!(
+                "http",
+                method = %request.method(),
+                path = %logged_path(request.uri().path()),
+            )
+        }),
+    )
+}
+
+/// The token-protected JSON routes, outside the session and CSRF layers. They sit behind a
+/// router that has nothing but the bearer check, so a refusal is decided before path and
+/// method are looked at and cannot tell which routes exist.
+/// Nest this as a service: merging it would replace the app's own fallback.
+fn machine_api(state: AppState, token: Secret) -> Router {
+    let routes = Router::new()
+        .route(API_STATE, get(routes::api::state))
+        .route(API_PRESS, post(routes::api::press))
+        .fallback(routes::api::not_found)
+        .method_not_allowed_fallback(routes::api::method_not_allowed)
+        .with_state(state);
+    Router::new()
+        .fallback_service(routes)
+        .layer(middleware::map_request(restore_uri))
+        .layer(middleware::from_fn_with_state(token, auth::require_bearer))
+        .layer(middleware::map_response(no_store))
+}
+
+/// Undoes the prefix stripping of the nesting, which also swallows a doubled slash: the
+/// routes must match the path exactly as it was requested.
+async fn restore_uri(OriginalUri(uri): OriginalUri, mut request: Request) -> Request {
+    *request.uri_mut() = uri;
+    request
+}
+
+async fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// The path as the request log shows it. A machine client may put its token in the path by
+/// mistake, and mistype the prefix as well, so of anything that looks like an API path only
+/// the known routes are named.
+fn logged_path(path: &str) -> &str {
+    match path.strip_prefix(API_PREFIX) {
+        _ if path == API_STATE || path == API_PRESS => path,
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => "/api/v1/*",
+        _ if resembles_api_path(path) => "/api/*",
+        _ => path,
+    }
+}
+
+/// Whether the path starts with `/api/` once percent-decoded, lower-cased and with repeated
+/// slashes collapsed. For logging only; routing is literal.
+fn resembles_api_path(path: &str) -> bool {
+    let hex = |byte: u8| char::from(byte).to_digit(16);
+    let mut rest = path.as_bytes();
+    let decoded = std::iter::from_fn(|| {
+        let (&first, tail) = rest.split_first()?;
+        if let (b'%', [high, low, after @ ..]) = (first, tail)
+            && let (Some(high), Some(low)) = (hex(*high), hex(*low))
+        {
+            rest = after;
+            return u8::try_from(high * 16 + low).ok();
+        }
+        rest = tail;
+        Some(first)
+    });
+    let mut previous = 0;
+    decoded
+        .filter(|&byte| std::mem::replace(&mut previous, byte) != b'/' || byte != b'/')
+        .map(|byte| byte.to_ascii_lowercase())
+        .take(b"/api/".len())
+        .eq(*b"/api/")
 }
 
 async fn security_headers(request: Request, next: Next) -> Response {

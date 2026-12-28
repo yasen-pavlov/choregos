@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::state::Mode;
 
+const API_TOKEN_ENV: &str = "CHOREGOS_API_TOKEN";
+
 #[derive(Clone, Default)]
 pub struct Secret(String);
 
@@ -45,6 +47,7 @@ pub struct Secrets {
     pub mqtt_password: Secret,
     pub ha_token: Secret,
     pub session_secret: Secret,
+    pub api_token: Option<Secret>,
     pub oidc_client_secret: Secret,
     pub local_password: Secret,
     pub tv_http_token: Option<Secret>,
@@ -554,7 +557,15 @@ pub struct LocalLoginConfig {
 pub fn load(path: impl AsRef<Path>) -> Result<(Config, String), ConfigError> {
     let text = std::fs::read_to_string(path)?;
     let mut config = Config::parse(&text)?;
-    config.resolve_secrets(|name| std::env::var(name).ok())?;
+    config.resolve_secrets(|name| match std::env::var(name) {
+        Ok(value) => Some(value),
+        // An invalid byte sequence is present, not unset. Its replacement
+        // character fails the same ASCII check as any other non-ASCII token.
+        Err(std::env::VarError::NotUnicode(value)) if name == API_TOKEN_ENV => {
+            Some(value.to_string_lossy().into_owned())
+        }
+        Err(_) => None,
+    })?;
     Ok((config, text))
 }
 
@@ -590,9 +601,18 @@ impl Config {
                 TvOffConfig::Webos { key_env, .. } => Some(required(key_env)?),
                 TvOffConfig::Ha => None,
             },
+            api_token: lookup(API_TOKEN_ENV)
+                .filter(|value| !value.is_empty())
+                .map(Secret),
         };
         if secrets.session_secret.expose().len() < 32 {
             return invalid("CHOREGOS_SESSION_SECRET must contain at least 32 bytes");
+        }
+        if let Some(token) = &secrets.api_token {
+            let value = token.expose();
+            if value.len() < 32 || !value.bytes().all(|byte| matches!(byte, b'!'..=b'~')) {
+                return invalid("CHOREGOS_API_TOKEN must contain at least 32 visible ASCII bytes");
+            }
         }
         self.secrets = secrets;
         Ok(())
@@ -605,6 +625,7 @@ impl Config {
             "CHOREGOS_MQTT_PASSWORD",
             "CHOREGOS_HA_TOKEN",
             "CHOREGOS_SESSION_SECRET",
+            API_TOKEN_ENV,
             "CHOREGOS_OIDC_CLIENT_SECRET",
             "CHOREGOS_LOCAL_PASSWORD",
         ] {
@@ -956,6 +977,51 @@ mod tests {
 
     fn example() -> Config {
         Config::parse(include_str!("../choregos.example.toml")).expect("valid example")
+    }
+
+    #[test]
+    fn machine_token_is_optional_visible_ascii_and_redacted() {
+        let mut config = example();
+        let dummy = format!("!{}~", "A".repeat(30));
+        let resolve = |config: &mut Config, token: Option<&str>| {
+            config.resolve_secrets(|name| {
+                if name == API_TOKEN_ENV {
+                    token.map(str::to_owned)
+                } else {
+                    Some("x".repeat(32))
+                }
+            })
+        };
+        for invalid in [
+            dummy[..31].into(),
+            format!("{dummy} "),
+            format!("{dummy}\t"),
+            format!("{dummy}\n"),
+            format!("{dummy}\x7f"),
+            "é".repeat(16),
+        ] {
+            let error = resolve(&mut config, Some(&invalid)).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "invalid configuration: CHOREGOS_API_TOKEN must contain at least 32 visible ASCII bytes"
+            );
+        }
+        resolve(&mut config, Some(&dummy)).unwrap();
+        let redacted = config.redacted_text().unwrap();
+        assert!(redacted.contains("# CHOREGOS_API_TOKEN = [REDACTED]"));
+        let state = crate::state::AppState::new(config.clone(), String::new());
+        assert_eq!(state.auth().api_token.as_ref().unwrap().expose(), dummy);
+        for output in [
+            redacted,
+            format!("{config:?}"),
+            format!("{:?}", state.auth()),
+        ] {
+            assert!(!output.contains(&dummy));
+        }
+        for token in [None, Some("")] {
+            resolve(&mut config, token).unwrap();
+            assert!(config.secrets.api_token.is_none());
+        }
     }
 
     #[test]

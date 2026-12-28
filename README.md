@@ -101,7 +101,7 @@ docker run --rm --name choregos -p 8095:8095 \
   -v "$PWD/config:/config" \
   -e CHOREGOS_MQTT_PASSWORD -e CHOREGOS_HA_TOKEN \
   -e CHOREGOS_SESSION_SECRET -e CHOREGOS_OIDC_CLIENT_SECRET \
-  -e CHOREGOS_LOCAL_PASSWORD \
+  -e CHOREGOS_LOCAL_PASSWORD -e CHOREGOS_API_TOKEN \
   ghcr.io/yasen-pavlov/choregos:latest
 ```
 
@@ -207,8 +207,28 @@ accepted **only through environment variables**, never as TOML keys:
 | `CHOREGOS_SESSION_SECRET` | ≥ 32 bytes of random session-signing material |
 | `CHOREGOS_OIDC_CLIENT_SECRET` | OIDC client secret for the web UI |
 | `CHOREGOS_LOCAL_PASSWORD` | Break-glass login password; hashed by the web layer |
+| `CHOREGOS_API_TOKEN` | Optional bearer token (at least 32 visible ASCII bytes, `0x21`–`0x7E`); unset or empty disables the machine API |
 | *(named by `tv.wake.token_env`)* | Complete header value for HTTP wake |
 | `CHOREGOS_TV_KEY` *(or `tv.off.key_env`)* | Existing LG webOS pairing key when `tv.off.kind = "webos"` |
+
+A machine client can read the room with `GET /api/v1/state` and use
+`POST /api/v1/press` to send a named key to the active source with a frame-by-frame
+result. Pass the token in the `Authorization: Bearer …` header; browser login
+does not grant machine access. Presses require the `aether` bridge, active mode
+and a verified source address. See [the machine API contract](DESIGN.md#10-machine-api).
+
+With the token in `CHOREGOS_API_TOKEN`, pass the header on standard input so
+the token is not in the `curl` arguments:
+
+```sh
+api=https://choregos.example.com/api/v1
+printf 'Authorization: Bearer %s\n' "$CHOREGOS_API_TOKEN" |
+  curl --fail-with-body --header @- "$api/state"
+
+printf 'Authorization: Bearer %s\n' "$CHOREGOS_API_TOKEN" |
+  curl --fail-with-body --header @- --header 'Content-Type: application/json' \
+    --data '{"key":"down","role":"streamer"}' "$api/press"
+```
 
 | Section | Settings |
 | --- | --- |

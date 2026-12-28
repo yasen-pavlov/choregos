@@ -2,6 +2,23 @@
 
 Deviations from DESIGN.md agreed in review. Newest first.
 
+## 2026-12-27 — Machine keys go only to the active source
+
+- “Pause before Standby” showed that sending User Control Pause to a displaced
+  player can make it assert Active Source and steal the input. The machine API
+  sends only to the currently active source, optionally checking the role
+  requested by the client. This does not change the engine's standby policy.
+- Resolve the verified address once on the engine task and use it for the
+  release even during a takeover; otherwise the first player can be left with
+  a held key and the second can receive a release for a key it never saw.
+  A live check found the roughly one-second bridge round trip between a
+  press and a release could cause a held key to repeat. Hand both frames
+  over together, then match their results independently. Retry a failed
+  release once unless the bridge refused or negatively acknowledged both
+  frames.
+- The API does not expose power, volume, input-select, operand-taking codes or
+  raw CEC; those remain the engine's or existing operator interfaces' concern.
+
 ## 2026-11-20 — Consume applied power signals before later resyncs
 
 - Outside warm-up, a performed role transition consumes the buffered signals of

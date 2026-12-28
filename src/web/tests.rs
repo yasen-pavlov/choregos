@@ -17,11 +17,13 @@ use crate::{
     config::{Config, ConfigError},
     state::{
         AppState, BridgeTelemetry, BusEntryView, BusPower, Command, CommandError, DecisionView,
-        FrameDirection, FrameView, RolePower, Snapshot, UiEvent,
+        FrameDirection, FrameView, Mode, PressError, PressFrameStatus, PressResult, RolePower,
+        Snapshot, UiEvent,
     },
 };
 
 const PASSWORD: &str = "test-only-password";
+const API_TOKEN: &str = "test-only-api-token-0123456789abcdef";
 const UNREACHABLE_ISSUER: &str = "http://127.0.0.1:9/";
 const PUBLIC_URL: &str = "https://choregos.example.com/";
 
@@ -127,7 +129,16 @@ struct Harness {
     path: std::path::PathBuf,
     /// Errors the fake runtime answers the next saves with, before touching the file.
     rejections: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<ConfigError>>>,
+    presses: std::sync::Arc<std::sync::Mutex<FakePresses>>,
     _directory: tempfile::TempDir,
+}
+
+/// Key presses as the fake runtime sees them: what it answers next and what it was asked.
+/// Without a prepared answer it drops the request, which the caller sees as "unavailable".
+#[derive(Default)]
+struct FakePresses {
+    answers: std::collections::VecDeque<Result<PressResult, PressError>>,
+    asked: Vec<(&'static str, Option<String>)>,
 }
 
 fn harness(issuer: &str) -> Harness {
@@ -139,13 +150,16 @@ fn harness_at(issuer: &str, public_url: &str) -> Harness {
 }
 
 fn harness_from(text: String) -> Harness {
+    harness_with_token(text, Some(API_TOKEN))
+}
+
+fn harness_with_token(text: String, api_token: Option<&str>) -> Harness {
     let mut config = Config::parse(&text).expect("test config is valid");
     config
-        .resolve_secrets(|name| {
-            Some(match name {
-                "CHOREGOS_LOCAL_PASSWORD" => PASSWORD.to_owned(),
-                _ => format!("test-only-{name}-0123456789abcdef"),
-            })
+        .resolve_secrets(|name| match name {
+            "CHOREGOS_LOCAL_PASSWORD" => Some(PASSWORD.to_owned()),
+            "CHOREGOS_API_TOKEN" => api_token.map(str::to_owned),
+            _ => Some(format!("test-only-{name}-0123456789abcdef")),
         })
         .expect("test secrets resolve");
     let directory = tempfile::tempdir().expect("temporary directory");
@@ -153,29 +167,34 @@ fn harness_from(text: String) -> Harness {
     std::fs::write(&path, &text).expect("test config is written");
     let state = AppState::new(config.clone(), text);
     let rejections = std::sync::Arc::default();
+    let presses = std::sync::Arc::default();
     fake_runtime(
         &state,
         config,
         path.clone(),
         std::sync::Arc::clone(&rejections),
+        std::sync::Arc::clone(&presses),
     );
     Harness {
         app: router(state.clone()),
         state,
         path,
         rejections,
+        presses,
         _directory: directory,
     }
 }
 
 /// Answers config reads and saves as the runtime does, against the harness file: a save is
 /// checked, compared with the file's hash and written by `runtime::reload`, then becomes the
-/// running config. Commands get no answer (the runtime is "unavailable" to them).
+/// running config. Key presses get the next prepared answer. Commands get no answer (the
+/// runtime is "unavailable" to them).
 fn fake_runtime(
     state: &AppState,
     mut running: Config,
     path: std::path::PathBuf,
     rejections: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<ConfigError>>>,
+    presses: std::sync::Arc<std::sync::Mutex<FakePresses>>,
 ) {
     let (sender, mut inputs) = tokio::sync::mpsc::channel(8);
     state.attach(sender);
@@ -202,6 +221,17 @@ fn fake_runtime(
                             }),
                     };
                     let _ = reply.send(result);
+                }
+                crate::runtime::Input::Request(crate::runtime::Request::PressKey {
+                    key,
+                    role,
+                    reply,
+                }) => {
+                    let mut presses = presses.lock().unwrap();
+                    presses.asked.push((key.name(), role));
+                    if let Some(answer) = presses.answers.pop_front() {
+                        let _ = reply.send(answer);
+                    }
                 }
                 _ => {}
             }
@@ -4384,4 +4414,803 @@ async fn the_cockpit_last_decisions_show_the_recorder_change_text() {
         recent.contains("<td class=\"mono\"><span class=\"dim\">—</span></td>"),
         "{recent}"
     );
+}
+
+const DOWN: &str = r#"{"key":"down"}"#;
+
+struct ApiAnswer {
+    status: StatusCode,
+    headers: axum::http::HeaderMap,
+    text: String,
+}
+
+impl ApiAnswer {
+    /// The JSON body of an answer from the enabled API, which must never be cached.
+    fn json(&self) -> serde_json::Value {
+        assert_eq!(self.headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            self.headers[header::CONTENT_TYPE],
+            "application/json",
+            "{}",
+            self.text
+        );
+        serde_json::from_str(&self.text).expect("JSON body")
+    }
+
+    /// Asserts a refusal of this status and code with a message and no other field than
+    /// `extra`, and returns the message.
+    fn refused(&self, status: StatusCode, code: &str, extra: serde_json::Value) -> String {
+        let mut json = self.json();
+        assert_eq!(self.status, status, "{json}");
+        let message = json["message"].take().as_str().expect("message").to_owned();
+        assert!(!message.is_empty());
+        let mut expected = extra;
+        expected["error"] = code.into();
+        expected["message"] = serde_json::Value::Null;
+        assert_eq!(json, expected);
+        message
+    }
+}
+
+fn api_request(method: &str, path: &str) -> axum::http::request::Builder {
+    Request::builder().method(method).uri(path)
+}
+
+fn authorized(method: &str, path: &str) -> axum::http::request::Builder {
+    api_request(method, path).header(header::AUTHORIZATION, format!("Bearer {API_TOKEN}"))
+}
+
+impl Harness {
+    /// Sends a machine API request. No answer may carry the token or touch a session cookie.
+    async fn api(&self, request: Request<Body>) -> ApiAnswer {
+        let what = format!("{} {}", request.method(), request.uri());
+        let response = self.send(request).await;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let text = body(response).await;
+        assert!(!headers.contains_key(header::SET_COOKIE), "{what}");
+        assert!(!format!("{headers:?}").contains(API_TOKEN), "{what}");
+        assert!(!text.contains(API_TOKEN), "{what}");
+        ApiAnswer {
+            status,
+            headers,
+            text,
+        }
+    }
+
+    async fn press(&self, json: &str) -> ApiAnswer {
+        self.api(
+            authorized("POST", "/api/v1/press")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json.to_owned()))
+                .unwrap(),
+        )
+        .await
+    }
+
+    fn answer_next_press(&self, answer: Result<PressResult, PressError>) {
+        self.presses.lock().unwrap().answers.push_back(answer);
+    }
+
+    fn asked_presses(&self) -> Vec<(&'static str, Option<String>)> {
+        self.presses.lock().unwrap().asked.clone()
+    }
+}
+
+/// Everything logged on this thread while the guard lives, at every level.
+#[derive(Clone, Default)]
+struct Logs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logs {
+    /// The second, idle dispatcher matters: while only one exists, tracing asks the thread
+    /// that first reaches a log statement whether it is enabled, and a parallel test without
+    /// a subscriber would switch it off for this one.
+    fn capture(&self) -> (tracing::subscriber::DefaultGuard, tracing::Dispatch) {
+        let output = self.clone();
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(move || output.clone())
+                .finish(),
+        );
+        let idle = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+        (guard, idle)
+    }
+
+    fn take(&self) -> String {
+        String::from_utf8(std::mem::take(&mut *self.0.lock().unwrap())).expect("utf-8 log")
+    }
+}
+
+#[tokio::test]
+async fn api_paths_look_like_any_unknown_path_without_a_configured_token() {
+    let h = harness_with_token(config_text(UNREACHABLE_ISSUER, PUBLIC_URL), None);
+    for method in ["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS"] {
+        let unknown = h
+            .api(
+                authorized(method, "/no-such-path")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        if method == "GET" {
+            assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+        }
+        for path in [
+            "/api/v1",
+            "/api/v1/",
+            "/api/v1/state",
+            "/api/v1/press",
+            "/api/v1/no-such-path",
+        ] {
+            for request in [authorized(method, path), api_request(method, path)] {
+                let answer = h.api(request.body(Body::empty()).unwrap()).await;
+                assert_eq!(answer.status, unknown.status, "{method} {path}");
+                assert_eq!(answer.text, unknown.text, "{method} {path}");
+                assert_eq!(answer.headers, unknown.headers, "{method} {path}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn api_requests_without_the_exact_token_are_refused_before_the_body_is_read() {
+    let h = harness(UNREACHABLE_ISSUER);
+    let logs = Logs::default();
+    let _guard = logs.capture();
+    let wrong = "f".repeat(API_TOKEN.len());
+    let last_byte = format!("{}0", &API_TOKEN[..API_TOKEN.len() - 1]);
+    let exact = format!("Bearer {API_TOKEN}");
+    let attempts: Vec<Vec<String>> = vec![
+        vec![],
+        vec![String::new()],
+        vec!["Bearer".to_owned()],
+        vec!["Bearer ".to_owned()],
+        vec![format!("Bearer {wrong}")],
+        vec![format!("Bearer {last_byte}")],
+        vec![format!("Bearer {}", &API_TOKEN[..32])],
+        vec![format!("Bearer {API_TOKEN}0")],
+        vec![format!("Basic {API_TOKEN}")],
+        vec![format!("Digest {API_TOKEN}")],
+        vec![format!("Bearer{API_TOKEN}")],
+        vec![format!("Bearer\t{API_TOKEN}")],
+        vec!["Bearer   ".to_owned()],
+        vec![API_TOKEN.to_owned()],
+        vec![exact.clone(), format!("Bearer {wrong}")],
+        vec![exact.clone(), exact],
+    ];
+    for attempt in &attempts {
+        for (method, path) in [
+            ("GET", "/api/v1/state"),
+            ("POST", "/api/v1/press"),
+            ("DELETE", "/api/v1/press"),
+            ("GET", "/api/v1/no-such-path"),
+            ("GET", "/api/v1"),
+            ("POST", "/api/v1/"),
+        ] {
+            let read = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let reading = std::sync::Arc::clone(&read);
+            let body = Body::from_stream(futures_util::stream::once(async move {
+                reading.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok::<_, std::io::Error>(DOWN)
+            }));
+            let mut request =
+                api_request(method, path).header(header::CONTENT_TYPE, "application/json");
+            for value in attempt {
+                request = request.header(header::AUTHORIZATION, value);
+            }
+            let answer = h.api(request.body(body).unwrap()).await;
+            answer.refused(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                serde_json::json!({}),
+            );
+            assert_eq!(answer.headers[header::WWW_AUTHENTICATE], "Bearer");
+            assert!(!read.load(std::sync::atomic::Ordering::Relaxed), "{path}");
+            let log = logs.take();
+            assert_eq!(log.matches("WARN").count(), 1, "{log}");
+            for secret in [API_TOKEN, &wrong, &last_byte, &API_TOKEN[..32]] {
+                assert!(!log.contains(secret), "{log}");
+            }
+        }
+    }
+    assert_eq!(h.asked_presses(), []);
+}
+
+#[tokio::test]
+async fn a_ui_session_does_not_open_the_api() {
+    let h = harness(UNREACHABLE_ISSUER);
+    let (cookie, csrf) = h.login().await;
+    for (method, path) in [("GET", "/api/v1/state"), ("POST", "/api/v1/press")] {
+        let request = api_request(method, path)
+            .header(header::COOKIE, &cookie)
+            .header("x-csrf-token", &csrf)
+            .header(header::CONTENT_TYPE, "application/json");
+        let answer = h.api(request.body(Body::from(DOWN)).unwrap()).await;
+        answer.refused(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            serde_json::json!({}),
+        );
+    }
+    assert_eq!(h.asked_presses(), []);
+    // With the token the cookie is ignored: it is neither needed nor refreshed.
+    let answer = h
+        .api(
+            authorized("GET", "/api/v1/state")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_api_token_does_not_open_the_ui() {
+    let h = harness(UNREACHABLE_ISSUER);
+    for path in ["/", "/recorder", "/devices", "/config", "/p/status"] {
+        let response = h
+            .send(authorized("GET", path).body(Body::empty()).unwrap())
+            .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "{path}");
+        assert_eq!(location(&response), "/login", "{path}");
+    }
+    let response = h
+        .send(
+            authorized("POST", "/actions/all-off")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn api_state_reports_the_room_in_config_order() {
+    let h = harness(UNREACHABLE_ISSUER);
+    let state = async || {
+        let request = authorized("GET", "/api/v1/state")
+            .body(Body::empty())
+            .unwrap();
+        let answer = h.api(request).await;
+        assert_eq!(answer.status, StatusCode::OK);
+        assert_eq!(answer.headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        answer.json()
+    };
+    // Before the first runtime snapshot: shadow, warming, nothing bound.
+    assert_eq!(
+        state().await,
+        serde_json::json!({
+            "mode": "shadow",
+            "warming": true,
+            "bridge_online": false,
+            "active_role": null,
+            "roles": [
+                {"role": "streamer", "name": "Test Streamer", "power": "off", "logical_address": null},
+                {"role": "console", "name": "Test Console", "power": "off", "logical_address": null},
+            ],
+        })
+    );
+    let mut snapshot = h.state.snapshot();
+    snapshot.mode = Mode::Active;
+    snapshot.warming = false;
+    snapshot.bridge_online = true;
+    snapshot.active_role = Some("console".to_owned());
+    snapshot.roles[0].last_logical_address = Some(4);
+    snapshot.roles[1].power = RolePower::On;
+    snapshot.roles[1].logical_address = Some(8);
+    h.state.publish(snapshot, []);
+    assert_eq!(
+        state().await,
+        serde_json::json!({
+            "mode": "active",
+            "warming": false,
+            "bridge_online": true,
+            "active_role": "console",
+            "roles": [
+                {"role": "streamer", "name": "Test Streamer", "power": "off", "logical_address": null},
+                {"role": "console", "name": "Test Console", "power": "on", "logical_address": 8},
+            ],
+        })
+    );
+}
+
+#[tokio::test]
+async fn api_press_passes_key_and_role_on_and_reports_both_frames() {
+    let h = harness(UNREACHABLE_ISSUER);
+    for json in [r#"{"key":"down"}"#, r#"{"role":"streamer","key":"down"}"#] {
+        h.answer_next_press(Ok(PressResult {
+            role: "streamer".to_owned(),
+            key: "down",
+            pressed: PressFrameStatus::Ack,
+            released: PressFrameStatus::Ack,
+        }));
+        let answer = h.press(json).await;
+        assert_eq!(answer.status, StatusCode::OK);
+        assert_eq!(
+            answer.json(),
+            serde_json::json!({
+                "role": "streamer", "key": "down", "pressed": "ack", "released": "ack",
+            })
+        );
+    }
+    assert_eq!(
+        h.asked_presses(),
+        [("down", None), ("down", Some("streamer".to_owned()))]
+    );
+}
+
+#[tokio::test]
+async fn api_press_maps_every_refusal_to_its_status_and_code() {
+    use serde_json::json;
+    let h = harness(UNREACHABLE_ISSUER);
+    for (error, status, code, extra) in [
+        (
+            PressError::BadRequest,
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            json!({}),
+        ),
+        (
+            PressError::Unavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            json!({}),
+        ),
+        (
+            PressError::Unsupported,
+            StatusCode::CONFLICT,
+            "unsupported",
+            json!({}),
+        ),
+        (
+            PressError::Shadow,
+            StatusCode::CONFLICT,
+            "shadow",
+            json!({}),
+        ),
+        (
+            PressError::NotReady,
+            StatusCode::CONFLICT,
+            "not_ready",
+            json!({}),
+        ),
+        (
+            PressError::NoActiveSource,
+            StatusCode::CONFLICT,
+            "no_active_source",
+            json!({}),
+        ),
+        (
+            PressError::NotActive {
+                active_role: "console".to_owned(),
+            },
+            StatusCode::CONFLICT,
+            "not_active",
+            json!({"active_role": "console"}),
+        ),
+        (PressError::Busy, StatusCode::CONFLICT, "busy", json!({})),
+        (
+            PressError::SendFailed(PressResult {
+                role: "streamer".to_owned(),
+                key: "down",
+                pressed: PressFrameStatus::Nack,
+                released: PressFrameStatus::NotSent,
+            }),
+            StatusCode::BAD_GATEWAY,
+            "send_failed",
+            json!({
+                "role": "streamer", "key": "down", "pressed": "nack", "released": "not_sent",
+            }),
+        ),
+    ] {
+        h.answer_next_press(Err(error));
+        h.press(DOWN).await.refused(status, code, extra);
+    }
+    // A runtime that goes away without an answer.
+    h.press(DOWN)
+        .await
+        .refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable", json!({}));
+}
+
+#[tokio::test]
+async fn api_press_refuses_every_other_body_without_quoting_it() {
+    let h = harness(UNREACHABLE_ISSUER);
+    let padded = |size: usize| format!("{DOWN}{}", " ".repeat(size - DOWN.len()));
+    let long = format!(r#"{{"key":"{}"}}"#, "quoted".repeat(200));
+    let oversized = padded(1025);
+    for json in [
+        "",
+        "quoted",
+        "\"quoted\"",
+        "null",
+        "{}",
+        r#"["down"]"#,
+        r#"["down","quoted"]"#,
+        r#" ["down"]"#,
+        r#"{"role":"quoted"}"#,
+        r#"{"key":7}"#,
+        r#"{"key":null}"#,
+        r#"{"key":"down","role":7}"#,
+        r#"{"key":"down","role":null}"#,
+        r#"{"key":"down","quoted":true}"#,
+        r#"{"key":"down","key":"quoted"}"#,
+        r#"{"key":"down"} quoted"#,
+        r#"{"key":"quoted"}"#,
+        r#"{"key":"power"}"#,
+        r#"{"key":"44"}"#,
+        &long,
+        &oversized,
+    ] {
+        let message = h.press(json).await.refused(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            serde_json::json!({}),
+        );
+        assert!(!message.contains("quoted"), "{message}");
+    }
+    let not_utf8 = authorized("POST", "/api/v1/press")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(&b"{\"key\":\"\xff\"}"[..]))
+        .unwrap();
+    let mut requests = vec![not_utf8];
+    for content_type in [
+        None,
+        Some("text/plain"),
+        Some("application/x-www-form-urlencoded"),
+        Some("application/jsonp"),
+        Some("application/json charset=utf-8"),
+        Some("application/json, text/plain"),
+        Some("application/json; charset"),
+        Some("application/json; =utf-8"),
+        Some("application/json; charset="),
+        Some("application/json; charset=utf-8 quoted"),
+        Some("application/json; charset=\"utf-8"),
+        Some("application/json; charset=\"utf-8\\\""),
+    ] {
+        let mut request = authorized("POST", "/api/v1/press");
+        if let Some(content_type) = content_type {
+            request = request.header(header::CONTENT_TYPE, content_type);
+        }
+        requests.push(request.body(Body::from(DOWN)).unwrap());
+    }
+    for second in ["application/json", "text/plain"] {
+        let request = authorized("POST", "/api/v1/press")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_TYPE, second);
+        requests.push(request.body(Body::from(DOWN)).unwrap());
+    }
+    for request in requests {
+        h.api(request).await.refused(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            serde_json::json!({}),
+        );
+    }
+    assert_eq!(h.asked_presses(), []);
+
+    // The limit itself and well-formed parameters are fine; these all reach the runtime.
+    h.press(&padded(1024)).await;
+    let content_types = [
+        "Application/JSON",
+        "application/json; charset=utf-8",
+        "application/json ;charset=utf-8;",
+        "application/json; charset=\"utf-8\"; note=\"a; \\\"b\\\"\"",
+    ];
+    for content_type in content_types {
+        let request = authorized("POST", "/api/v1/press")
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(DOWN))
+            .unwrap();
+        h.api(request).await;
+    }
+    assert_eq!(
+        h.asked_presses(),
+        vec![("down", None); 1 + content_types.len()]
+    );
+}
+
+#[tokio::test]
+async fn unknown_api_paths_and_methods_are_json_refusals_for_an_authorized_caller() {
+    let h = harness(UNREACHABLE_ISSUER);
+    for path in ["/api/v1", "/api/v1/", "/api/v1/no-such-path"] {
+        for method in ["GET", "POST"] {
+            let request = authorized(method, path).body(Body::empty()).unwrap();
+            h.api(request)
+                .await
+                .refused(StatusCode::NOT_FOUND, "not_found", serde_json::json!({}));
+        }
+    }
+    for (method, path, allowed) in [
+        ("POST", "/api/v1/state", "GET,HEAD"),
+        ("GET", "/api/v1/press", "POST"),
+        ("PUT", "/api/v1/press", "POST"),
+    ] {
+        let request = authorized(method, path).body(Body::empty()).unwrap();
+        let answer = h.api(request).await;
+        answer.refused(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            serde_json::json!({}),
+        );
+        assert_eq!(answer.headers[header::ALLOW], allowed, "{method} {path}");
+    }
+}
+
+#[tokio::test]
+async fn accepted_api_requests_are_traced_without_the_token() {
+    let h = harness(UNREACHABLE_ISSUER);
+    let logs = Logs::default();
+    let _guard = logs.capture();
+    let state = authorized("GET", "/api/v1/state")
+        .body(Body::empty())
+        .unwrap();
+    h.api(state).await;
+    h.press(DOWN).await;
+    h.press("{}").await;
+    let log = logs.take();
+    for path in ["/api/v1/state", "/api/v1/press"] {
+        assert!(log.contains(path), "{log}");
+    }
+    assert!(!log.contains(API_TOKEN), "{log}");
+}
+
+#[tokio::test]
+async fn one_or_more_spaces_separate_the_bearer_scheme_from_the_token() {
+    let h = harness(UNREACHABLE_ISSUER);
+    for credentials in [
+        format!("Bearer {API_TOKEN}"),
+        format!("bearer  {API_TOKEN}"),
+        format!("BEARER    {API_TOKEN}"),
+    ] {
+        let request = api_request("GET", "/api/v1/state")
+            .header(header::AUTHORIZATION, &credentials)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(h.api(request).await.status, StatusCode::OK, "{credentials}");
+    }
+}
+
+#[tokio::test]
+async fn a_token_in_the_url_of_an_api_request_is_not_logged() {
+    let on = harness(UNREACHABLE_ISSUER);
+    let off = harness_with_token(config_text(UNREACHABLE_ISSUER, PUBLIC_URL), None);
+    let logs = Logs::default();
+    let _guard = logs.capture();
+    for (uri, logged) in [
+        (format!("/api/v1/{API_TOKEN}"), "/api/v1/*"),
+        (format!("/api/v1/press/{API_TOKEN}"), "/api/v1/*"),
+        (format!("/api/v1//{API_TOKEN}"), "/api/v1/*"),
+        (format!("/api/v1?token={API_TOKEN}"), "/api/v1/*"),
+        (format!("/api/v1/x?token={API_TOKEN}"), "/api/v1/*"),
+        (format!("/api/v1/state?token={API_TOKEN}"), "/api/v1/state"),
+        (format!("/api/v1/press?token={API_TOKEN}"), "/api/v1/press"),
+        (format!("/API/v1/{API_TOKEN}"), "/api/*"),
+        (format!("/api//v1/{API_TOKEN}"), "/api/*"),
+        (format!("//api/v1/{API_TOKEN}"), "/api/*"),
+        (format!("/%61pi/v1/{API_TOKEN}"), "/api/*"),
+        (format!("/%2F%41PI%2fv1%2F{API_TOKEN}"), "/api/*"),
+        (format!("/api/{API_TOKEN}"), "/api/*"),
+    ] {
+        for h in [&on, &off] {
+            for request in [api_request("GET", &uri), authorized("GET", &uri)] {
+                h.api(request.body(Body::empty()).unwrap()).await;
+                let log = logs.take();
+                assert!(log.contains(&format!("path={logged}}}")), "{log}");
+                assert!(!log.contains(API_TOKEN), "{log}");
+            }
+        }
+    }
+    // Paths outside the API are logged as they are, also those that only look similar.
+    for path in [
+        "/no-such-path",
+        "/api",
+        "/apis/x",
+        "/x/api/",
+        "/%6/api/",
+        "/%",
+    ] {
+        on.get(path, None).await;
+        let log = logs.take();
+        assert!(log.contains(&format!("path={path}}}")), "{log}");
+    }
+}
+
+#[tokio::test]
+async fn an_api_path_must_match_literally() {
+    let h = harness(UNREACHABLE_ISSUER);
+    for (method, path) in [
+        ("GET", "/api/v1//state"),
+        ("POST", "/api/v1//press"),
+        ("POST", "/api/v1///press"),
+        ("POST", "/api/v1/press/"),
+        ("POST", "/api/v1/%70ress"),
+    ] {
+        let read = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for request in [api_request(method, path), authorized(method, path)] {
+            let accepted = request
+                .headers_ref()
+                .is_some_and(|headers| headers.contains_key(header::AUTHORIZATION));
+            let reading = std::sync::Arc::clone(&read);
+            let body = Body::from_stream(futures_util::stream::once(async move {
+                reading.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok::<_, std::io::Error>(DOWN)
+            }));
+            let request = request
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body)
+                .unwrap();
+            let (status, code) = if accepted {
+                (StatusCode::NOT_FOUND, "not_found")
+            } else {
+                (StatusCode::UNAUTHORIZED, "unauthorized")
+            };
+            let answer = h.api(request).await;
+            answer.refused(status, code, serde_json::json!({}));
+        }
+        assert!(!read.load(std::sync::atomic::Ordering::Relaxed), "{path}");
+    }
+    assert_eq!(h.asked_presses(), []);
+}
+
+#[tokio::test]
+async fn a_401_is_the_same_for_every_api_path_and_method() {
+    let h = harness(UNREACHABLE_ISSUER);
+    let mut first = None;
+    for path in [
+        "/api/v1/state",
+        "/api/v1/press",
+        "/api/v1/no-such-path",
+        "/api/v1/state/",
+        "/api/v1/",
+        "/api/v1",
+    ] {
+        for method in [
+            "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT",
+        ] {
+            let request = api_request(method, path).body(Body::empty()).unwrap();
+            let answer = h.api(request).await;
+            assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{method} {path}");
+            assert!(!answer.headers.contains_key(header::ALLOW));
+            let first = first.get_or_insert_with(|| answer.headers.clone());
+            assert_eq!(answer.headers, *first, "{method} {path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn enabling_the_api_changes_no_other_path() {
+    let on = harness(UNREACHABLE_ISSUER);
+    let off = harness_with_token(config_text(UNREACHABLE_ISSUER, PUBLIC_URL), None);
+    let mut answers = Vec::new();
+    for h in [&on, &off] {
+        let (cookie, csrf) = h.login().await;
+        let mut seen = Vec::new();
+        for path in [
+            "/no-such-path",
+            "/api",
+            "/api/",
+            "/api/v1x",
+            "/api/v2/state",
+            "/",
+            "/p/no-such-partial",
+            "/actions/resync",
+            "/login",
+            "/healthz",
+            "/static/no-such-file",
+        ] {
+            for method in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
+                for (session, token) in [
+                    (false, None),
+                    (true, None),
+                    (true, Some("wrong")),
+                    (true, Some(csrf.as_str())),
+                ] {
+                    let mut request = api_request(method, path);
+                    if session {
+                        request = request.header(header::COOKIE, &cookie);
+                    }
+                    if let Some(token) = token {
+                        request = request.header("x-csrf-token", token);
+                    }
+                    let response = h.send(request.body(Body::empty()).unwrap()).await;
+                    let status = response.status();
+                    let refreshed = session_cookie(&response).is_some();
+                    let allow = response.headers().get(header::ALLOW).cloned();
+                    // Pages carry a random CSRF token; the refusals must match to the byte.
+                    let text = if status.is_success() {
+                        String::new()
+                    } else {
+                        body(response).await
+                    };
+                    let what = format!("{method} {path} {session} {}", token == Some("wrong"));
+                    seen.push((what, status, refreshed, allow, text));
+                }
+            }
+        }
+        answers.push(seen);
+    }
+    for (on, off) in answers[0].iter().zip(&answers[1]) {
+        assert_eq!(on, off);
+    }
+    assert!(answers[0].iter().any(|(what, status, ..)| {
+        what == "POST /no-such-path true true" && *status == StatusCode::FORBIDDEN
+    }));
+}
+
+/// The `Set-Cookie` headers of the answer to a request with this UI session.
+async fn cookies_set(
+    h: &Harness,
+    request: axum::http::request::Builder,
+    (cookie, csrf): &(String, String),
+) -> (StatusCode, Vec<axum::http::HeaderValue>) {
+    let request = request
+        .header(header::COOKIE, cookie)
+        .header("x-csrf-token", csrf)
+        .header(header::CONTENT_TYPE, "application/json");
+    let response = h.send(request.body(Body::from(DOWN)).unwrap()).await;
+    let cookies = response.headers().get_all(header::SET_COOKIE).iter();
+    (response.status(), cookies.cloned().collect())
+}
+
+#[tokio::test]
+async fn the_enabled_api_never_sets_or_refreshes_a_session_cookie() {
+    let h = harness(UNREACHABLE_ISSUER);
+    let session = h.login().await;
+    // The same session is refreshed elsewhere, so an empty list below means something.
+    let (_, control) = cookies_set(&h, api_request("GET", "/no-such-path"), &session).await;
+    assert_eq!(control.len(), 1);
+    for (method, path, accepted) in [
+        ("GET", "/api/v1/state", StatusCode::OK),
+        ("POST", "/api/v1/press", StatusCode::SERVICE_UNAVAILABLE),
+        ("PUT", "/api/v1/press", StatusCode::METHOD_NOT_ALLOWED),
+        ("GET", "/api/v1/no-such-path", StatusCode::NOT_FOUND),
+        ("GET", "/api/v1", StatusCode::NOT_FOUND),
+    ] {
+        let refused = cookies_set(&h, api_request(method, path), &session).await;
+        assert_eq!(
+            refused,
+            (StatusCode::UNAUTHORIZED, vec![]),
+            "{method} {path}"
+        );
+        let answered = cookies_set(&h, authorized(method, path), &session).await;
+        assert_eq!(answered, (accepted, vec![]), "{method} {path}");
+    }
+}
+
+#[tokio::test]
+async fn the_disabled_api_sets_the_cookies_of_any_unknown_path() {
+    let h = harness_with_token(config_text(UNREACHABLE_ISSUER, PUBLIC_URL), None);
+    let session = h.login().await;
+    for method in ["GET", "POST"] {
+        let unknown = cookies_set(&h, authorized(method, "/no-such-path"), &session).await;
+        assert_eq!(unknown.0, StatusCode::NOT_FOUND, "{method}");
+        for path in ["/api/v1", "/api/v1/state", "/api/v1/press", "/api/v1/x"] {
+            let answer = cookies_set(&h, authorized(method, path), &session).await;
+            assert_eq!(answer, unknown, "{method} {path}");
+        }
+        // Without a session none is started.
+        for path in ["/no-such-path", "/api/v1/state"] {
+            let request = authorized(method, path).body(Body::empty()).unwrap();
+            let response = h.send(request).await;
+            assert!(
+                !response.headers().contains_key(header::SET_COOKIE),
+                "{path}"
+            );
+        }
+    }
 }

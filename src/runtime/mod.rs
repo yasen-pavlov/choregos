@@ -5,6 +5,7 @@ pub mod executor;
 pub mod ha;
 pub mod mqtt;
 pub mod observe;
+mod press;
 pub mod probe;
 pub mod trace;
 pub mod webos;
@@ -12,13 +13,13 @@ pub mod wol;
 
 use crate::{
     action::Action,
-    cec::{Frame, bus::LearnedIdentity, frame::physical_address, opcode},
+    cec::{Frame, bus::LearnedIdentity, frame::physical_address, keys::RemoteKey, opcode},
     config::{Config, ConfigError},
     engine::{Engine, Event},
     state::{
         AppState, BridgeTelemetry, BusEntryView, Command, CommandError, ConsoleState, DecisionView,
-        FrameDirection, FrameView, HaEntityView, HaView, Mode, RolePower, RoleView, Snapshot,
-        UiEvent,
+        FrameDirection, FrameView, HaEntityView, HaView, Mode, PressError, PressResult, RolePower,
+        RoleView, Snapshot, UiEvent,
     },
 };
 use chrono::{DateTime, Utc};
@@ -36,6 +37,11 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 pub(crate) enum Request {
     Command(Command, Option<oneshot::Sender<Result<(), CommandError>>>),
+    PressKey {
+        key: RemoteKey,
+        role: Option<String>,
+        reply: oneshot::Sender<Result<PressResult, PressError>>,
+    },
     /// The configuration file as it is on disk now.
     ReadConfig(oneshot::Sender<Result<String, ConfigError>>),
     /// Writes the text when the file's `config_hash` still equals the expected hash.
@@ -410,6 +416,7 @@ struct Runtime {
     trace: Option<trace::TraceWriter>,
     last_identities: Option<Vec<LearnedIdentity>>,
     decisions_dirty: bool,
+    press: Option<press::InFlight>,
 }
 
 impl Runtime {
@@ -456,6 +463,7 @@ impl Runtime {
             trace: Some(trace),
             last_identities: None,
             decisions_dirty: true,
+            press: None,
         };
         runtime.record_decisions(wall, &mut vec![]);
         runtime.publish_snapshot(now, wall, vec![]).await;
@@ -506,6 +514,11 @@ impl Runtime {
                     .iter()
                     .any(|event| matches!(event, Event::BridgeOnline));
                 self.apply_events(decoded.events, now, wall, &mut ui_events);
+                if let (Some(bridge::SendKey::Id(id)), Some(status)) =
+                    (decoded.result_for, decoded.press_result)
+                {
+                    self.complete_press_frame(&id, status, wall, &mut ui_events);
+                }
                 if let Some(bus) = decoded.bus {
                     self.snapshot.bridge_bus = Some(bus);
                 }
@@ -533,6 +546,13 @@ impl Runtime {
             }
             Input::Request(Request::Command(command, reply)) => {
                 self.handle_command(command, reply, now).await
+            }
+            Input::Request(Request::PressKey { key, role, reply }) => {
+                self.start_press(key, role.as_deref(), reply, now, wall, &mut ui_events);
+                if !ui_events.is_empty() {
+                    self.publish_snapshot(now, wall, ui_events).await;
+                }
+                return Ok(());
             }
             Input::Request(Request::ReadConfig(reply)) => {
                 let _ = reply.send(read_config(&self.path).await);
@@ -668,26 +688,36 @@ impl Runtime {
             let actions = self.engine.handle(event, now, wall);
             self.record_decisions(wall, ui_events);
             for (frame, id) in self.adapters().dispatch(actions, &self.engine) {
-                if self.engine.config.trace.keep_days != 0 {
-                    self.trace_entry(
-                        wall,
-                        trace::TraceEntry::Sent {
-                            bridge: self.engine.config.bridge.name().into(),
-                            to: frame.to,
-                            data: frame
-                                .opcode
-                                .into_iter()
-                                .chain(frame.params.iter().copied())
-                                .collect(),
-                            id,
-                        },
-                    );
-                }
-                let view = frame_view(&frame, wall, FrameDirection::Sent, &self.engine);
-                push_ring(&mut self.snapshot.recent_frames, view.clone(), 2000);
-                ui_events.push(UiEvent::Frame(view));
+                self.record_sent_frame(&frame, id, wall, ui_events);
             }
         }
+    }
+
+    fn record_sent_frame(
+        &mut self,
+        frame: &Frame,
+        id: Option<String>,
+        wall: DateTime<Utc>,
+        ui_events: &mut Vec<UiEvent>,
+    ) {
+        if self.engine.config.trace.keep_days != 0 {
+            self.trace_entry(
+                wall,
+                trace::TraceEntry::Sent {
+                    bridge: self.engine.config.bridge.name().into(),
+                    to: frame.to,
+                    data: frame
+                        .opcode
+                        .into_iter()
+                        .chain(frame.params.iter().copied())
+                        .collect(),
+                    id,
+                },
+            );
+        }
+        let view = frame_view(frame, wall, FrameDirection::Sent, &self.engine);
+        push_ring(&mut self.snapshot.recent_frames, view.clone(), 2000);
+        ui_events.push(UiEvent::Frame(view));
     }
 
     fn record_decisions(&mut self, wall: DateTime<Utc>, ui_events: &mut Vec<UiEvent>) {
@@ -867,6 +897,30 @@ impl Runtime {
         self.state.publish(self.snapshot.clone(), ui_events);
     }
 
+    async fn expire_press(
+        &mut self,
+        rx: &mut mpsc::Receiver<Input>,
+        deadline: tokio::time::Instant,
+    ) -> anyhow::Result<()> {
+        // Results and observations share the bridge FIFO. Honor a correlated
+        // result already in the queue, but bound the drain to that prefix so
+        // a continuing flood of other inputs cannot postpone the timer.
+        for _ in 0..rx.len() {
+            let Ok(input) = rx.try_recv() else { break };
+            self.handle_input(input, Instant::now(), Utc::now()).await?;
+            if self.press.as_ref().map(press::InFlight::deadline) != Some(deadline) {
+                return Ok(());
+            }
+        }
+        let wall = Utc::now();
+        let mut ui_events = vec![];
+        self.finish_press_window(wall, &mut ui_events);
+        if !ui_events.is_empty() {
+            self.publish_snapshot(Instant::now(), wall, ui_events).await;
+        }
+        Ok(())
+    }
+
     async fn run_loop(
         &mut self,
         rx: &mut mpsc::Receiver<Input>,
@@ -878,12 +932,23 @@ impl Runtime {
                 .engine
                 .next_deadline()
                 .unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
+            let press_deadline = self.press.as_ref().map(press::InFlight::deadline);
             let input = tokio::select! {
                 _ = &mut shutdown => break,
+                _ = tokio::time::sleep_until(press_deadline.unwrap_or(deadline.into())), if press_deadline.is_some() => {
+                    self.expire_press(rx, press_deadline.expect("press deadline armed")).await?;
+                    continue;
+                }
                 _ = tokio::time::sleep_until(deadline.into()) => Input::Event(Event::Tick),
                 input = rx.recv() => match input { Some(input) => input, None => break },
             };
             self.handle_input(input, Instant::now(), Utc::now()).await?;
+        }
+        let wall = Utc::now();
+        let mut ui_events = vec![];
+        self.interrupt_press(wall, &mut ui_events);
+        if !ui_events.is_empty() {
+            self.publish_snapshot(Instant::now(), wall, ui_events).await;
         }
         if let Some(writer) = self.writer.take() {
             writer.flush().await;

@@ -1,10 +1,15 @@
-use super::{ha::Ha, mqtt::Mqtt, webos, wol};
+use super::{
+    ha::Ha,
+    mqtt::{Mqtt, PressPair, PressSend},
+    webos, wol,
+};
 #[cfg(test)]
 use crate::action::IdentifyQueries;
 use crate::{
     action::Action,
-    config::{Config, TvOffConfig, WakeConfig},
-    state::Mode,
+    cec::keys::RemoteKey,
+    config::{BridgeConfig, Config, TvOffConfig, WakeConfig},
+    state::{Mode, PressError},
 };
 use std::sync::{
     Arc,
@@ -17,13 +22,48 @@ pub struct Executor {
     pub active: Arc<AtomicBool>,
 }
 impl Executor {
-    fn permits(&self, action: &Action, config: &Config) -> bool {
-        let mode = if self.active.load(Ordering::Acquire) {
+    pub(super) fn mode(&self, config: &Config) -> Mode {
+        if self.active.load(Ordering::Acquire) {
             config.mode
         } else {
             Mode::Shadow
-        };
-        if suppressed(mode, action) {
+        }
+    }
+
+    pub(super) fn press_pair(
+        &self,
+        config: &Config,
+        to: u8,
+        key: RemoteKey,
+    ) -> Result<Option<PressPair>, PressError> {
+        self.check_press(config, &config.bridge)?;
+        Ok(self.mqtt.send_press_pair(to, key))
+    }
+
+    pub(super) fn press_release(
+        &self,
+        config: &Config,
+        bridge: &BridgeConfig,
+        to: u8,
+    ) -> Option<PressSend> {
+        self.check_press(config, bridge).ok()?;
+        self.mqtt.send_press_release(to)
+    }
+
+    fn check_press(&self, config: &Config, bridge: &BridgeConfig) -> Result<(), PressError> {
+        if self.mode(config) == Mode::Shadow {
+            return Err(PressError::Shadow);
+        }
+        // Never send a release to a replacement bridge, or send a pair
+        // while the engine and transport disagree about the current bridge.
+        if &config.bridge != bridge || !self.mqtt.uses_bridge(bridge) {
+            return Err(PressError::Unavailable);
+        }
+        Ok(())
+    }
+
+    fn permits(&self, action: &Action, config: &Config) -> bool {
+        if suppressed(self.mode(config), action) {
             tracing::info!(action = %serde_json::to_string(action).expect("serializable action"), "would: execute action");
             false
         } else {
