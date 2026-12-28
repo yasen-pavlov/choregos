@@ -8,8 +8,8 @@ use super::super::{
     trace,
 };
 use crate::{
-    cec::Frame,
-    config::{BridgeConfig, Config},
+    cec::{Frame, keys::key_by_name},
+    config::{BridgeConfig, Config, Presence},
     engine::{Engine, Event},
     state::{
         AppState, Command, Mode, PressError, PressFrameStatus as Status, PressResult, UiEvent,
@@ -56,7 +56,11 @@ fn configuration() -> Config {
 
 impl Rig {
     async fn new(config: Config) -> Self {
-        let (mqtt, bus) = Mqtt::test_bridge_transport(config.bridge.clone(), true, 32);
+        Self::with_capacity(config, 32).await
+    }
+
+    async fn with_capacity(config: Config, capacity: usize) -> Self {
+        let (mqtt, bus) = Mqtt::test_bridge_transport(config.bridge.clone(), true, capacity);
         let (ha, _) = Ha::fake();
         let (effects, _effects_rx) = mpsc::channel(16);
         let (tx, rx) = mpsc::channel(16);
@@ -142,7 +146,11 @@ impl Rig {
             .unwrap();
     }
 
-    async fn finish_release_in_loop(&mut self, request: impl Future<Output = Answer>) -> Answer {
+    async fn finish_in_loop(
+        &mut self,
+        request: impl Future<Output = Answer>,
+        ack_retry: bool,
+    ) -> Answer {
         let mut frames = self.runtime.state.subscribe();
         let mqtt = self.runtime.adapters().executor.mqtt.clone();
         let config = self.runtime.engine.config.clone();
@@ -155,18 +163,17 @@ impl Rig {
             }),
             async {
                 let result = tokio::time::timeout(AETHER_SEND_WINDOW * 3, async {
-                    loop {
-                        if matches!(frames.recv().await.unwrap(), UiEvent::Frame(frame) if frame.data == "45")
-                        {
-                            break;
+                    if ack_retry {
+                        loop {
+                            if matches!(frames.recv().await.unwrap(), UiEvent::Frame(frame) if frame.data == "45") {
+                                break;
+                            }
                         }
+                        let retry = take_frame(&mut self.bus);
+                        assert_eq!((retry.to, retry.data.as_str()), (4, "45"));
+                        let result = mqtt.test_ingress(&config, outcome(&retry, seq, "ack")).unwrap();
+                        tx.send(result).await.unwrap();
                     }
-                    let release = take_frame(&mut self.bus);
-                    assert_eq!((release.to, release.data.as_str()), (4, "45"));
-                    let result = mqtt
-                        .test_ingress(&config, outcome(&release, seq, "ack"))
-                        .unwrap();
-                    tx.send(result).await.unwrap();
                     request.await
                 })
                 .await
@@ -212,6 +219,15 @@ fn take_frame(bus: &mut EventLoop) -> Tx {
     }
 }
 
+fn take_pair(bus: &mut EventLoop) -> (Tx, Tx) {
+    let press = take_frame(bus);
+    let release = take_frame(bus);
+    assert_eq!((press.to, press.data.as_str()), (4, "4402"));
+    assert_eq!((release.to, release.data.as_str()), (press.to, "45"));
+    assert_ne!(press.id, release.id);
+    (press, release)
+}
+
 fn outcome(frame: &Tx, seq: u32, status: &str) -> trace::TraceEntry {
     let mut payload =
         json!({"ev":"tx", "seq":seq, "id":frame.id, "origin":"host", "status":status});
@@ -244,8 +260,7 @@ async fn sends_named_key_to_active_address_and_traces_both_matched_results_witho
     let mut request = Box::pin(rig.request("down", Some("streamer")));
     assert!(poll!(&mut request).is_pending());
     rig.drive_request().await;
-    let press = take_frame(&mut rig.bus);
-    assert_eq!((press.to, press.data.as_str()), (4, "4402"));
+    let (press, release) = take_pair(&mut rig.bus);
     rig.assert_no_frame();
     rig.result(
         &Tx {
@@ -259,9 +274,7 @@ async fn sends_named_key_to_active_address_and_traces_both_matched_results_witho
     rig.assert_no_frame();
     assert!(poll!(&mut request).is_pending());
     rig.result(&press, "ack").await;
-    let release = take_frame(&mut rig.bus);
-    assert_eq!((release.to, release.data.as_str()), (4, "45"));
-    assert_ne!(press.id, release.id);
+    rig.assert_no_frame();
     assert!(poll!(&mut request).is_pending());
     rig.result(&release, "ack").await;
     assert_eq!(request.await, Ok(report(Status::Ack, Status::Ack)));
@@ -302,11 +315,45 @@ async fn sends_named_key_to_active_address_and_traces_both_matched_results_witho
         recorded,
         [
             (press.id.clone(), "4402".into()),
-            (press.id, "ack".into()),
             (release.id.clone(), "45".into()),
+            (press.id, "ack".into()),
             (release.id, "ack".into())
         ]
     );
+}
+
+#[tokio::test]
+async fn due_engine_poll_cannot_split_a_press_pair() {
+    for poll_first in [true, false] {
+        let mut config = configuration();
+        config.device[0].presence = Presence::Poll;
+        config.timing.presence_misses = 5;
+        let mut rig = Rig::new(config).await;
+        let mut press = Box::pin(rig.request("down", None));
+        assert!(poll!(&mut press).is_pending());
+        let request = rig.rx.try_recv().unwrap();
+        let tick = Input::Event(Event::Tick);
+        let at =
+            Instant::now() + Duration::from_secs(rig.runtime.engine.config.timing.presence_poll_s);
+        let inputs = if poll_first {
+            [tick, request]
+        } else {
+            [request, tick]
+        };
+        for input in inputs {
+            rig.runtime.handle_input(input, at, rig.wall).await.unwrap();
+        }
+
+        rig.bus.clean();
+        let mut frames = vec![];
+        while !rig.bus.pending.is_empty() {
+            frames.push(take_frame(&mut rig.bus).data);
+        }
+        let start = frames.iter().position(|data| data == "4402").unwrap();
+        let poll = frames.iter().position(|data| data == "8F").unwrap();
+        assert_eq!(frames.get(start + 1).map(String::as_str), Some("45"));
+        assert_eq!(poll < start, poll_first);
+    }
 }
 
 #[tokio::test]
@@ -334,7 +381,7 @@ async fn key_validation_precedes_runtime_and_offline_precedes_unsupported_and_sh
 }
 
 #[tokio::test]
-async fn shadow_request_and_direct_executor_call_cannot_send() {
+async fn shadow_and_a_mismatched_adapter_refuse_the_pair_in_the_executor() {
     let mut config = configuration();
     config.mode = Mode::Shadow;
     let mut rig = Rig::new(config).await;
@@ -342,37 +389,77 @@ async fn shadow_request_and_direct_executor_call_cannot_send() {
     rig.refuse(None, PressError::Shadow).await;
     let executor = &rig.runtime.adapters().executor;
     // Bypass even the runtime admission check: the actual send lane refuses both frames.
-    for data in [[0x44, 0x02].as_slice(), [0x45].as_slice()] {
-        assert!(matches!(
-            executor.press_frame(&rig.runtime.engine.config, 4, data),
-            Err(PressError::Shadow)
-        ));
-    }
+    let config = &rig.runtime.engine.config;
+    assert!(matches!(
+        executor.press_pair(config, 4, key_by_name("down").unwrap()),
+        Err(PressError::Shadow)
+    ));
+    assert!(executor.press_release(config, &config.bridge, 4).is_none());
+
+    let mut other = Config::clone(config);
+    other.mode = Mode::Active;
+    other.bridge = BridgeConfig::Aether {
+        node: "other-bridge".into(),
+        logical_address: 0,
+    };
+    assert!(matches!(
+        executor.press_pair(&other, 4, key_by_name("down").unwrap()),
+        Err(PressError::Unavailable)
+    ));
     rig.assert_no_frame();
 }
 
 #[tokio::test]
-async fn a_shadow_switch_after_press_cannot_send_the_release() {
+async fn shadow_or_a_changed_bridge_blocks_the_release_retry() {
+    for shadow in [true, false] {
+        let mut rig = Rig::new(configuration()).await;
+        let mut request = Box::pin(rig.request("down", None));
+        assert!(poll!(&mut request).is_pending());
+        rig.drive_request().await;
+        let (press, release) = take_pair(&mut rig.bus);
+        rig.result(&press, "ack").await;
+        let nack = rig.bridge_input(outcome(&release, 2, "nack"));
+        if shadow {
+            // Exercise the executor's safety latch independently of the config.
+            rig.runtime
+                .adapters()
+                .executor
+                .active
+                .store(false, std::sync::atomic::Ordering::Release);
+        } else {
+            Arc::make_mut(&mut rig.runtime.engine.config).bridge = BridgeConfig::Aether {
+                node: "new-bridge".into(),
+                logical_address: 0,
+            };
+        }
+        rig.runtime
+            .handle_input(nack, Instant::now(), rig.wall)
+            .await
+            .unwrap();
+        assert_eq!(
+            poll!(&mut request),
+            std::task::Poll::Ready(Err(PressError::SendFailed(report(
+                Status::Ack,
+                Status::NotSent
+            ))))
+        );
+        rig.assert_no_frame();
+    }
+}
+
+#[tokio::test]
+async fn disconnected_transport_refuses_both_frames() {
     let mut rig = Rig::new(configuration()).await;
-    let mut request = Box::pin(rig.request("down", None));
-    assert!(poll!(&mut request).is_pending());
-    rig.drive_request().await;
-    let press = take_frame(&mut rig.bus);
     rig.runtime
         .adapters()
         .executor
-        .active
-        .store(false, std::sync::atomic::Ordering::Release);
-    // Exercise the executor's live safety latch while the engine config is still active.
-    rig.result(&press, "ack").await;
-    assert_eq!(
-        poll!(&mut request),
-        std::task::Poll::Ready(Err(PressError::SendFailed(report(
-            Status::Ack,
-            Status::NotSent
-        ))))
-    );
-    rig.assert_no_frame();
+        .mqtt
+        .test_set_connected(false);
+    rig.refuse(
+        None,
+        PressError::SendFailed(report(Status::NotSent, Status::NotSent)),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -405,20 +492,84 @@ async fn warming_resync_unbound_unverified_absent_and_mismatched_sources_refuse(
 }
 
 #[tokio::test]
-async fn nack_or_rejection_does_not_send_release() {
-    for (wire, status) in [("nack", Status::Nack), ("rejected", Status::Rejected)] {
-        let mut rig = Rig::new(configuration()).await;
-        let mut request = Box::pin(rig.request("down", None));
-        assert!(poll!(&mut request).is_pending());
-        rig.drive_request().await;
-        let press = take_frame(&mut rig.bus);
-        rig.result(&press, wire).await;
-        assert_eq!(
-            request.await,
-            Err(PressError::SendFailed(report(status, Status::NotSent)))
-        );
-        rig.assert_no_frame();
+async fn two_negative_results_do_not_retry_an_already_sent_release() {
+    for (press_wire, press_status) in [("nack", Status::Nack), ("rejected", Status::Rejected)] {
+        for (release_wire, release_status) in
+            [("nack", Status::Nack), ("rejected", Status::Rejected)]
+        {
+            let mut rig = Rig::new(configuration()).await;
+            let mut request = Box::pin(rig.request("down", None));
+            assert!(poll!(&mut request).is_pending());
+            rig.drive_request().await;
+            let (press, release) = take_pair(&mut rig.bus);
+            rig.result(&release, release_wire).await;
+            rig.assert_no_frame();
+            assert!(poll!(&mut request).is_pending());
+            rig.result(&press, press_wire).await;
+            assert_eq!(
+                request.await,
+                Err(PressError::SendFailed(report(press_status, release_status)))
+            );
+            rig.assert_no_frame();
+        }
     }
+}
+
+#[tokio::test]
+async fn release_line_error_retries_without_waiting_for_the_press_result() {
+    let mut rig = Rig::new(configuration()).await;
+    let mut request = Box::pin(rig.request("down", None));
+    assert!(poll!(&mut request).is_pending());
+    rig.drive_request().await;
+    let (press, release) = take_pair(&mut rig.bus);
+
+    rig.result(&release, "line_error").await;
+    let retry = take_frame(&mut rig.bus);
+    assert_eq!((retry.to, retry.data.as_str()), (press.to, "45"));
+    rig.result(&retry, "ack").await;
+    assert!(poll!(&mut request).is_pending());
+    rig.assert_no_frame();
+
+    rig.result(&press, "ack").await;
+    assert_eq!(request.await, Ok(report(Status::Ack, Status::Ack)));
+    rig.assert_no_frame();
+}
+
+#[tokio::test]
+async fn release_nack_waits_for_the_press_result_before_retrying() {
+    let mut rig = Rig::new(configuration()).await;
+    let mut request = Box::pin(rig.request("down", None));
+    assert!(poll!(&mut request).is_pending());
+    rig.drive_request().await;
+    let (press, release) = take_pair(&mut rig.bus);
+
+    rig.result(&release, "nack").await;
+    rig.assert_no_frame();
+    assert!(poll!(&mut request).is_pending());
+
+    rig.result(&press, "ack").await;
+    let retry = take_frame(&mut rig.bus);
+    assert_eq!((retry.to, retry.data.as_str()), (press.to, "45"));
+    rig.result(&retry, "ack").await;
+    assert_eq!(request.await, Ok(report(Status::Ack, Status::Ack)));
+    rig.assert_no_frame();
+}
+
+#[tokio::test]
+async fn release_ack_before_press_result_is_credited_to_the_release() {
+    let mut rig = Rig::new(configuration()).await;
+    let mut request = Box::pin(rig.request("down", None));
+    assert!(poll!(&mut request).is_pending());
+    rig.drive_request().await;
+    let (press, release) = take_pair(&mut rig.bus);
+    rig.result(&release, "ack").await;
+    assert!(poll!(&mut request).is_pending());
+    rig.result(&press, "nack").await;
+    assert_eq!(
+        request.await,
+        Err(PressError::SendFailed(report(Status::Nack, Status::Ack)))
+    );
+    rig.assert_no_frame();
 }
 
 #[tokio::test]
@@ -432,10 +583,9 @@ async fn uncertain_press_results_still_release_and_are_not_reported_as_success()
         let mut request = Box::pin(rig.request("down", None));
         assert!(poll!(&mut request).is_pending());
         rig.drive_request().await;
-        let press = take_frame(&mut rig.bus);
+        let (press, release) = take_pair(&mut rig.bus);
         rig.result(&press, wire).await;
-        let release = take_frame(&mut rig.bus);
-        assert_eq!((release.to, release.data.as_str()), (4, "45"));
+        rig.assert_no_frame();
         rig.result(&release, "ack").await;
         assert_eq!(
             request.await,
@@ -446,14 +596,28 @@ async fn uncertain_press_results_still_release_and_are_not_reported_as_success()
 }
 
 #[tokio::test(start_paused = true)]
-async fn runtime_times_out_missing_results() {
+async fn press_timeout_with_release_ack_reports_both_without_retry() {
     let mut rig = Rig::new(configuration()).await;
     let mut request = Box::pin(rig.request("down", None));
     assert!(poll!(&mut request).is_pending());
     rig.drive_request().await;
-    assert_eq!(take_frame(&mut rig.bus).data, "4402");
+    let (_, release) = take_pair(&mut rig.bus);
+    rig.result(&release, "ack").await;
     assert_eq!(
-        rig.finish_release_in_loop(request).await,
+        rig.finish_in_loop(request, false).await,
+        Err(PressError::SendFailed(report(Status::Timeout, Status::Ack)))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn release_timeout_retries_once_despite_press_timeout() {
+    let mut rig = Rig::new(configuration()).await;
+    let mut request = Box::pin(rig.request("down", None));
+    assert!(poll!(&mut request).is_pending());
+    rig.drive_request().await;
+    take_pair(&mut rig.bus);
+    assert_eq!(
+        rig.finish_in_loop(request, true).await,
         Err(PressError::SendFailed(report(Status::Timeout, Status::Ack)))
     );
 }
@@ -467,19 +631,23 @@ async fn queued_press_result_beats_timeout_without_reordering_received_frames_in
         let mut request = Box::pin(rig.request("down", None));
         assert!(poll!(&mut request).is_pending());
         rig.drive_request().await;
-        let press = take_frame(&mut rig.bus);
+        let (press, release) = take_pair(&mut rig.bus);
         let received = trace::TraceEntry::AetherBus {
             node: "cec-bridge".into(),
             payload: json!({"ev":"rx","seq":1,"from":4,"to":15,"data":"822100"}),
         };
-        for entry in [received, outcome(&press, 2, "ack")] {
+        for entry in [
+            received,
+            outcome(&release, 2, "ack"),
+            outcome(&press, 3, "ack"),
+        ] {
             assert!(rig.runtime.tx.try_send(rig.bridge_input(entry)).is_ok());
         }
-        rig.seq = 2;
+        rig.seq = 3;
         // Acknowledge before the runtime next polls, then make the timer ready.
         tokio::time::advance(AETHER_SEND_WINDOW + Duration::from_millis(1)).await;
         assert_eq!(
-            rig.finish_release_in_loop(request).await,
+            rig.finish_in_loop(request, false).await,
             Ok(report(Status::Ack, Status::Ack))
         );
 
@@ -510,7 +678,7 @@ async fn queued_press_result_beats_timeout_without_reordering_received_frames_in
 #[tokio::test(start_paused = true)]
 async fn shutdown_releases_only_if_no_release_has_been_handed_over() {
     for (pressed, prior_releases, connected, shadow) in [
-        (Status::Timeout, 0, true, false),
+        (Status::Timeout, 1, true, false), // Both results outstanding.
         (Status::Ack, 1, true, false),
         (Status::Ack, 2, true, false), // Shutdown during the second outstanding release.
         (Status::Ack, 1, false, false), // Transport drops after the release went out.
@@ -518,25 +686,27 @@ async fn shutdown_releases_only_if_no_release_has_been_handed_over() {
         (Status::Timeout, 0, false, false),
         (Status::Timeout, 0, true, true),
     ] {
-        let mut rig = Rig::new(configuration()).await;
+        let capacity = if prior_releases == 0 { 1 } else { 32 };
+        let mut rig = Rig::with_capacity(configuration(), capacity).await;
         let mut request = Box::pin(rig.request("down", None));
         assert!(poll!(&mut request).is_pending());
         rig.drive_request().await;
-        let press = take_frame(&mut rig.bus);
-        assert_eq!((press.to, press.data.as_str()), (4, "4402"));
+        let (press, release) = if prior_releases == 0 {
+            let press = take_frame(&mut rig.bus);
+            assert_eq!((press.to, press.data.as_str()), (4, "4402"));
+            (press, None)
+        } else {
+            let (press, release) = take_pair(&mut rig.bus);
+            (press, Some(release))
+        };
         let executor = rig.runtime.adapters().executor.clone();
         if pressed == Status::Ack {
-            executor.mqtt.test_set_connected(prior_releases > 0);
             rig.result(&press, "ack").await;
-            if prior_releases > 0 {
-                let release = take_frame(&mut rig.bus);
-                assert_eq!((release.to, release.data.as_str()), (4, "45"));
-                if prior_releases == 2 {
-                    rig.result(&release, "nack").await;
-                    let retry = take_frame(&mut rig.bus);
-                    assert_eq!((retry.to, retry.data.as_str()), (4, "45"));
-                }
-            }
+        }
+        if prior_releases == 2 {
+            rig.result(&release.unwrap(), "nack").await;
+            let retry = take_frame(&mut rig.bus);
+            assert_eq!((retry.to, retry.data.as_str()), (4, "45"));
         }
         rig.assert_no_frame();
         executor.mqtt.test_set_connected(connected);
@@ -581,31 +751,52 @@ async fn shutdown_releases_only_if_no_release_has_been_handed_over() {
     }
 }
 
+#[tokio::test]
+async fn shutdown_reports_a_known_release_result_without_retrying() {
+    for (wire, released) in [("ack", Status::Ack), ("nack", Status::Nack)] {
+        let mut rig = Rig::new(configuration()).await;
+        let mut request = Box::pin(rig.request("down", None));
+        assert!(poll!(&mut request).is_pending());
+        rig.drive_request().await;
+        let (_, release) = take_pair(&mut rig.bus);
+        rig.result(&release, wire).await;
+        rig.runtime
+            .run_loop(&mut rig.rx, std::future::ready(()))
+            .await
+            .unwrap();
+        assert_eq!(
+            poll!(&mut request),
+            std::task::Poll::Ready(Err(PressError::SendFailed(report(
+                Status::Timeout,
+                released
+            ))))
+        );
+        rig.assert_no_frame();
+    }
+}
+
 #[tokio::test(start_paused = true)]
-async fn release_retries_after_one_window_if_transport_was_down() {
-    let mut rig = Rig::new(configuration()).await;
+async fn a_release_that_did_not_reach_mqtt_retries_one_window_after_handoff() {
+    // One slot accepts 44 but refuses 45 during the locked pair handoff.
+    let mut rig = Rig::with_capacity(configuration(), 1).await;
     let mut request = Box::pin(rig.request("down", None));
     assert!(poll!(&mut request).is_pending());
     rig.drive_request().await;
     let press = take_frame(&mut rig.bus);
-    rig.seq = 1;
-    let ack = rig.bridge_input(outcome(&press, rig.seq, "ack"));
+    let at = tokio::time::Instant::now();
+    rig.assert_no_frame();
     let mqtt = rig.runtime.adapters().executor.mqtt.clone();
     mqtt.test_set_connected(false);
-    let at = tokio::time::Instant::now();
-    rig.runtime
-        .handle_input(ack, Instant::now(), rig.wall)
-        .await
-        .unwrap();
-    rig.assert_no_frame();
-    assert!(poll!(&mut request).is_pending());
 
-    // Restore the transport between attempts. The loop must send the release
-    // only after the cooldown; it must not wait an extra result window first.
+    // Time the retry from handoff, not from the later press result. Restore
+    // connectivity before the retry is due.
     tokio::time::advance(Duration::from_secs(2)).await;
     mqtt.test_set_connected(true);
+    rig.result(&press, "ack").await;
+    assert!(poll!(&mut request).is_pending());
+    rig.assert_no_frame();
     assert_eq!(
-        rig.finish_release_in_loop(request).await,
+        rig.finish_in_loop(request, true).await,
         Ok(report(Status::Ack, Status::Ack))
     );
     let elapsed = at.elapsed();
@@ -622,10 +813,15 @@ async fn release_failure_retries_once_and_reports_the_last_status() {
         let mut request = Box::pin(rig.request("down", None));
         assert!(poll!(&mut request).is_pending());
         rig.drive_request().await;
-        let press = take_frame(&mut rig.bus);
-        rig.result(&press, "ack").await;
-        let release = take_frame(&mut rig.bus);
-        rig.result(&release, "nack").await;
+        let (press, release) = take_pair(&mut rig.bus);
+        if status == Status::Ack {
+            rig.result(&press, "ack").await;
+            rig.result(&release, "nack").await;
+        } else {
+            rig.result(&release, "nack").await;
+            rig.assert_no_frame();
+            rig.result(&press, "ack").await;
+        }
         let retry = take_frame(&mut rig.bus);
         assert_eq!((retry.to, retry.data.as_str()), (4, "45"));
         assert_ne!(retry.id, release.id);
@@ -647,7 +843,8 @@ async fn concurrent_request_is_refused_without_waiting_and_target_is_pinned_thro
     let mut first = Box::pin(rig.request("down", None));
     assert!(poll!(&mut first).is_pending());
     rig.drive_request().await;
-    let press = take_frame(&mut rig.bus);
+    let (press, release) = take_pair(&mut rig.bus);
+    rig.result(&press, "ack").await;
     rig.refuse(
         Some("player"),
         PressError::NotActive {
@@ -670,29 +867,30 @@ async fn concurrent_request_is_refused_without_waiting_and_target_is_pinned_thro
         Some("player")
     );
     assert_eq!(rig.runtime.engine.identity.roles.get("player"), Some(&8));
-    rig.result(&press, "ack").await;
-    let release = take_frame(&mut rig.bus);
-    assert_eq!((release.to, release.data.as_str()), (press.to, "45"));
-    rig.result(&release, "ack").await;
+    rig.result(&release, "nack").await;
+    let retry = take_frame(&mut rig.bus);
+    assert_eq!((retry.to, retry.data.as_str()), (press.to, "45"));
+    rig.result(&retry, "ack").await;
     assert_eq!(first.await, Ok(report(Status::Ack, Status::Ack)));
     rig.assert_no_frame();
 }
 
 #[tokio::test]
-async fn dropping_request_after_press_does_not_cancel_release() {
+async fn dropping_request_does_not_cancel_release_retry() {
     let mut rig = Rig::new(configuration()).await;
     let mut request = Box::pin(rig.request("down", None));
     assert!(poll!(&mut request).is_pending());
     rig.drive_request().await;
-    let press = take_frame(&mut rig.bus);
+    let (press, release) = take_pair(&mut rig.bus);
     drop(request);
     rig.result(&press, "ack").await;
-    let release = take_frame(&mut rig.bus);
-    assert_eq!((release.to, release.data.as_str()), (press.to, "45"));
-    rig.result(&release, "ack").await;
+    rig.result(&release, "nack").await;
+    let retry = take_frame(&mut rig.bus);
+    assert_eq!((retry.to, retry.data.as_str()), (press.to, "45"));
+    rig.result(&retry, "ack").await;
     rig.assert_no_frame();
     let mut next = Box::pin(rig.request("down", None));
     assert!(poll!(&mut next).is_pending());
     rig.drive_request().await;
-    assert_eq!(take_frame(&mut rig.bus).data, "4402");
+    take_pair(&mut rig.bus);
 }

@@ -1,13 +1,14 @@
 use super::{
     ha::Ha,
-    mqtt::{Mqtt, PressSend},
+    mqtt::{Mqtt, PressPair, PressSend},
     webos, wol,
 };
 #[cfg(test)]
 use crate::action::IdentifyQueries;
 use crate::{
     action::Action,
-    config::{Config, TvOffConfig, WakeConfig},
+    cec::keys::RemoteKey,
+    config::{BridgeConfig, Config, TvOffConfig, WakeConfig},
     state::{Mode, PressError},
 };
 use std::sync::{
@@ -29,16 +30,36 @@ impl Executor {
         }
     }
 
-    pub(super) fn press_frame(
+    pub(super) fn press_pair(
         &self,
         config: &Config,
         to: u8,
-        data: &[u8],
-    ) -> Result<Option<PressSend>, PressError> {
+        key: RemoteKey,
+    ) -> Result<Option<PressPair>, PressError> {
+        self.check_press(config, &config.bridge)?;
+        Ok(self.mqtt.send_press_pair(to, key))
+    }
+
+    pub(super) fn press_release(
+        &self,
+        config: &Config,
+        bridge: &BridgeConfig,
+        to: u8,
+    ) -> Option<PressSend> {
+        self.check_press(config, bridge).ok()?;
+        self.mqtt.send_press_release(to)
+    }
+
+    fn check_press(&self, config: &Config, bridge: &BridgeConfig) -> Result<(), PressError> {
         if self.mode(config) == Mode::Shadow {
             return Err(PressError::Shadow);
         }
-        Ok(self.mqtt.send_press_frame(to, data))
+        // Never send a release to a replacement bridge, or send a pair
+        // while the engine and transport disagree about the current bridge.
+        if &config.bridge != bridge || !self.mqtt.uses_bridge(bridge) {
+            return Err(PressError::Unavailable);
+        }
+        Ok(())
     }
 
     fn permits(&self, action: &Action, config: &Config) -> bool {

@@ -516,9 +516,8 @@ impl Runtime {
                 self.apply_events(decoded.events, now, wall, &mut ui_events);
                 if let (Some(bridge::SendKey::Id(id)), Some(status)) =
                     (decoded.result_for, decoded.press_result)
-                    && self.press.as_ref().is_some_and(|press| press.awaits(&id))
                 {
-                    self.complete_press_frame(status, wall, &mut ui_events);
+                    self.complete_press_frame(&id, status, wall, &mut ui_events);
                 }
                 if let Some(bus) = decoded.bus {
                     self.snapshot.bridge_bus = Some(bus);

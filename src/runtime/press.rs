@@ -15,30 +15,85 @@ type Reply = oneshot::Sender<Result<PressResult, PressError>>;
 pub(super) struct InFlight {
     to: u8,
     config: Arc<Config>,
-    step: Step,
+    pressed: Option<PressSend>,
+    release: Release,
     result: PressResult,
     reply: Reply,
 }
 
-enum Step {
-    Press(PressSend),
-    Release(PressSend),
+enum Release {
+    Initial(PressSend),
+    // A non-ACK result from the first release. Only a NACK or rejection
+    // needs the press result to decide whether to retry.
+    RetryIfNeeded,
     RetryAt(Deadline),
-    RetryRelease(PressSend),
+    Retrying(PressSend),
+    Done,
+}
+
+impl Release {
+    fn pending(&self) -> Option<&PressSend> {
+        match self {
+            Self::Initial(send) | Self::Retrying(send) => Some(send),
+            _ => None,
+        }
+    }
 }
 
 impl InFlight {
     pub(super) fn deadline(&self) -> Deadline {
-        match &self.step {
-            Step::Press(send) | Step::Release(send) | Step::RetryRelease(send) => send.deadline,
-            Step::RetryAt(at) => *at,
-        }
+        let released = if let Release::RetryAt(at) = self.release {
+            Some(at)
+        } else {
+            self.release.pending().map(|send| send.deadline)
+        };
+        self.pressed
+            .iter()
+            .map(|send| send.deadline)
+            .chain(released)
+            .min()
+            .expect("an in-flight press has a pending result or retry")
     }
 
-    pub(super) fn awaits(&self, id: &str) -> bool {
-        match &self.step {
-            Step::Press(send) | Step::Release(send) | Step::RetryRelease(send) => send.id == id,
-            Step::RetryAt(_) => false,
+    fn finish_pressed(&mut self, status: Status) {
+        self.pressed = None;
+        self.result.pressed = status;
+    }
+
+    fn finish_released(&mut self, status: Status) {
+        self.result.released = status;
+        self.release = if matches!(self.release, Release::Initial(_)) && status != Status::Ack {
+            Release::RetryIfNeeded
+        } else {
+            Release::Done
+        };
+    }
+
+    fn record_result(&mut self, id: &str, status: Status) -> bool {
+        if self.pressed.as_ref().is_some_and(|send| send.id == id) {
+            self.finish_pressed(status);
+        } else if self.release.pending().is_some_and(|send| send.id == id) {
+            self.finish_released(status);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn expire_results(&mut self, now: Deadline) {
+        if self
+            .pressed
+            .as_ref()
+            .is_some_and(|send| send.deadline <= now)
+        {
+            self.finish_pressed(Status::Timeout);
+        }
+        if self
+            .release
+            .pending()
+            .is_some_and(|send| send.deadline <= now)
+        {
+            self.finish_released(Status::Timeout);
         }
     }
 
@@ -52,10 +107,8 @@ impl InFlight {
     }
 }
 
-enum ReleaseSend {
-    Pending(PressSend),
-    TransportUnavailable,
-    Blocked,
+fn refused_by_bridge(status: Status) -> bool {
+    matches!(status, Status::Nack | Status::Rejected)
 }
 
 impl Runtime {
@@ -131,13 +184,38 @@ impl Runtime {
             pressed: Status::NotSent,
             released: Status::NotSent,
         };
-        let data = [opcode::USER_CONTROL_PRESSED, key.code()];
-        match self.send_press_frame(to, &data, wall, ui_events) {
-            Ok(Some(send)) => {
+        match self
+            .adapters()
+            .executor
+            .press_pair(&self.engine.config, to, key)
+        {
+            Ok(Some(pair)) => {
+                self.record_press_frame(
+                    &pair.pressed,
+                    to,
+                    opcode::USER_CONTROL_PRESSED,
+                    &[key.code()],
+                    wall,
+                    ui_events,
+                );
+                let release = if let Some(sent) = pair.released {
+                    self.record_press_frame(
+                        &sent,
+                        to,
+                        opcode::USER_CONTROL_RELEASED,
+                        &[],
+                        wall,
+                        ui_events,
+                    );
+                    Release::Initial(sent)
+                } else {
+                    Release::RetryAt(Deadline::now() + AETHER_SEND_WINDOW)
+                };
                 self.press = Some(InFlight {
                     to,
                     config: self.engine.config.clone(),
-                    step: Step::Press(send),
+                    pressed: Some(pair.pressed),
+                    release,
                     result,
                     reply,
                 });
@@ -153,26 +231,17 @@ impl Runtime {
 
     pub(super) fn complete_press_frame(
         &mut self,
+        id: &str,
         status: Status,
         wall: DateTime<Utc>,
         ui_events: &mut Vec<UiEvent>,
     ) {
-        let mut press = self.press.take().expect("only a pending frame completes");
-        match press.step {
-            Step::Press(_) => {
-                press.result.pressed = status;
-                if matches!(status, Status::Nack | Status::Rejected) {
-                    press.reply();
-                } else {
-                    self.release(press, false, wall, ui_events);
-                }
-            }
-            Step::Release(_) if status != Status::Ack => self.release(press, true, wall, ui_events),
-            Step::Release(_) | Step::RetryRelease(_) => {
-                press.result.released = status;
-                press.reply();
-            }
-            Step::RetryAt(_) => unreachable!("a pending retry has not sent a frame"),
+        if self
+            .press
+            .as_mut()
+            .is_some_and(|press| press.record_result(id, status))
+        {
+            self.advance_press(Deadline::now(), wall, ui_events);
         }
     }
 
@@ -181,15 +250,10 @@ impl Runtime {
         wall: DateTime<Utc>,
         ui_events: &mut Vec<UiEvent>,
     ) {
-        if self
-            .press
-            .as_ref()
-            .is_some_and(|press| matches!(press.step, Step::RetryAt(_)))
-        {
-            let press = self.press.take().expect("pending release retry");
-            self.release(press, true, wall, ui_events);
-        } else {
-            self.complete_press_frame(Status::Timeout, wall, ui_events);
+        let now = Deadline::now();
+        if let Some(press) = &mut self.press {
+            press.expire_results(now);
+            self.advance_press(now, wall, ui_events);
         }
     }
 
@@ -197,39 +261,52 @@ impl Runtime {
         let Some(mut press) = self.press.take() else {
             return;
         };
-        if matches!(press.step, Step::Press(_)) {
-            press.result.pressed = Status::Timeout;
+        if press.pressed.is_some() {
+            press.finish_pressed(Status::Timeout);
         }
-        press.result.released = match press.step {
-            Step::Release(_) | Step::RetryRelease(_) => Status::Timeout,
-            Step::Press(_) | Step::RetryAt(_) => match self.send_release(&press, wall, ui_events) {
-                ReleaseSend::Pending(_) => Status::Timeout,
-                ReleaseSend::TransportUnavailable | ReleaseSend::Blocked => Status::NotSent,
-            },
-        };
-        press.reply();
+        match press.release {
+            Release::Initial(_) | Release::Retrying(_) => press.result.released = Status::Timeout,
+            Release::RetryAt(_) => {
+                if self.send_release(&press, wall, ui_events).is_some() {
+                    press.result.released = Status::Timeout;
+                }
+            }
+            Release::RetryIfNeeded | Release::Done => {}
+        }
+        let _ = press.reply.send(Err(PressError::SendFailed(press.result)));
     }
 
-    fn release(
-        &mut self,
-        mut press: InFlight,
-        retry: bool,
-        wall: DateTime<Utc>,
-        ui_events: &mut Vec<UiEvent>,
-    ) {
-        press.step = match self.send_release(&press, wall, ui_events) {
-            ReleaseSend::Pending(send) if retry => Step::RetryRelease(send),
-            ReleaseSend::Pending(send) => Step::Release(send),
-            ReleaseSend::TransportUnavailable if !retry => {
-                Step::RetryAt(Deadline::now() + AETHER_SEND_WINDOW)
+    fn advance_press(&mut self, now: Deadline, wall: DateTime<Utc>, ui_events: &mut Vec<UiEvent>) {
+        let mut press = self.press.take().expect("advancing an in-flight press");
+        let retry = match press.release {
+            Release::RetryIfNeeded
+                if press.pressed.is_none() || !refused_by_bridge(press.result.released) =>
+            {
+                if refused_by_bridge(press.result.pressed)
+                    && refused_by_bridge(press.result.released)
+                {
+                    press.release = Release::Done;
+                    false
+                } else {
+                    true
+                }
             }
-            ReleaseSend::TransportUnavailable | ReleaseSend::Blocked => {
-                press.result.released = Status::NotSent;
-                press.reply();
-                return;
-            }
+            Release::RetryAt(at) => at <= now,
+            _ => false,
         };
-        self.press = Some(press);
+        if retry {
+            if let Some(send) = self.send_release(&press, wall, ui_events) {
+                press.release = Release::Retrying(send);
+            } else {
+                press.result.released = Status::NotSent;
+                press.release = Release::Done;
+            }
+        }
+        if press.pressed.is_none() && matches!(press.release, Release::Done) {
+            press.reply();
+        } else {
+            self.press = Some(press);
+        }
     }
 
     fn send_release(
@@ -237,42 +314,41 @@ impl Runtime {
         press: &InFlight,
         wall: DateTime<Utc>,
         ui_events: &mut Vec<UiEvent>,
-    ) -> ReleaseSend {
-        // A reconfiguration must not reroute the release to a different
-        // physical bridge. The executor also rechecks shadow on every attempt.
-        if self.engine.config.bridge != press.config.bridge {
-            return ReleaseSend::Blocked;
-        }
-        match self.send_press_frame(press.to, &[opcode::USER_CONTROL_RELEASED], wall, ui_events) {
-            Ok(Some(send)) => ReleaseSend::Pending(send),
-            Ok(None) => ReleaseSend::TransportUnavailable,
-            Err(_) => ReleaseSend::Blocked,
-        }
+    ) -> Option<PressSend> {
+        let sent = self.adapters().executor.press_release(
+            &self.engine.config,
+            &press.config.bridge,
+            press.to,
+        )?;
+        self.record_press_frame(
+            &sent,
+            press.to,
+            opcode::USER_CONTROL_RELEASED,
+            &[],
+            wall,
+            ui_events,
+        );
+        Some(sent)
     }
 
-    fn send_press_frame(
+    fn record_press_frame(
         &mut self,
+        sent: &PressSend,
         to: u8,
-        data: &[u8],
+        opcode: u8,
+        params: &[u8],
         wall: DateTime<Utc>,
         ui_events: &mut Vec<UiEvent>,
-    ) -> Result<Option<PressSend>, PressError> {
-        let send = self
-            .adapters()
-            .executor
-            .press_frame(&self.engine.config, to, data)?;
-        if let Some(send) = &send {
-            let frame = Frame {
-                from: self.engine.bus.bridge,
-                to,
-                opcode: data.first().copied(),
-                params: data[1..].to_vec(),
-                ack: None,
-                t_us: None,
-            };
-            self.record_sent_frame(&frame, Some(send.id.clone()), wall, ui_events);
-        }
-        Ok(send)
+    ) {
+        let frame = Frame {
+            from: self.engine.bus.bridge,
+            to,
+            opcode: Some(opcode),
+            params: params.to_vec(),
+            ack: None,
+            t_us: None,
+        };
+        self.record_sent_frame(&frame, Some(sent.id.clone()), wall, ui_events);
     }
 }
 

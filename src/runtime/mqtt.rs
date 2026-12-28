@@ -5,6 +5,7 @@ use super::{
 #[cfg(test)]
 use crate::engine;
 use crate::{
+    cec::{keys::RemoteKey, opcode},
     config::{BridgeConfig, Config},
     state::{Command, Mode, Snapshot},
 };
@@ -33,6 +34,11 @@ pub struct Mqtt {
 pub(super) struct PressSend {
     pub(super) id: String,
     pub(super) deadline: tokio::time::Instant,
+}
+
+pub(super) struct PressPair {
+    pub(super) pressed: PressSend,
+    pub(super) released: Option<PressSend>,
 }
 
 enum Setup {
@@ -121,11 +127,11 @@ impl Mqtt {
             let mut last_error = String::new();
             let mut setup = VecDeque::new();
             loop {
-                flush_setup(&transport.client, &mut setup);
+                transport.flush_setup(&mut setup);
                 match eventloop.poll().await {
                     Ok(Event::Incoming(Incoming::ConnAck(_))) => {
                         setup = setup_messages(&config, &removed_roles);
-                        flush_setup(&transport.client, &mut setup);
+                        transport.flush_setup(&mut setup);
                         {
                             let mut outstanding = transport
                                 .ingress
@@ -234,23 +240,66 @@ impl Mqtt {
         true
     }
     pub fn send(&self, to: u8, data: &[u8]) -> Option<Option<String>> {
-        self.send_frame("s-", to, data)
-    }
-
-    pub(super) fn send_press_frame(&self, to: u8, data: &[u8]) -> Option<PressSend> {
-        if !matches!(self.bridge, BridgeConfig::Aether { .. }) {
-            return None;
-        }
-        let id = self.send_frame(bridge::PRESS_ID_PREFIX, to, data)??;
-        let deadline = tokio::time::Instant::now() + bridge::AETHER_SEND_WINDOW;
-        Some(PressSend { id, deadline })
-    }
-
-    fn send_frame(&self, id_prefix: &str, to: u8, data: &[u8]) -> Option<Option<String>> {
         let mut correlation = self
             .ingress
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.send_locked(&mut correlation, "s-", to, data)
+    }
+
+    pub(super) fn uses_bridge(&self, bridge: &BridgeConfig) -> bool {
+        &self.bridge == bridge
+    }
+
+    pub(super) fn send_press_pair(&self, to: u8, key: RemoteKey) -> Option<PressPair> {
+        if !matches!(self.bridge, BridgeConfig::Aether { .. }) {
+            return None;
+        }
+        // Every MQTT publisher (including setup) takes this lock. The broker
+        // queue cannot receive a different publish between these two frames.
+        let mut correlation = self
+            .ingress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pressed = self.send_press_locked(
+            &mut correlation,
+            to,
+            &[opcode::USER_CONTROL_PRESSED, key.code()],
+        )?;
+        let released =
+            self.send_press_locked(&mut correlation, to, &[opcode::USER_CONTROL_RELEASED]);
+        Some(PressPair { pressed, released })
+    }
+
+    pub(super) fn send_press_release(&self, to: u8) -> Option<PressSend> {
+        if !matches!(self.bridge, BridgeConfig::Aether { .. }) {
+            return None;
+        }
+        let mut correlation = self
+            .ingress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.send_press_locked(&mut correlation, to, &[opcode::USER_CONTROL_RELEASED])
+    }
+
+    fn send_press_locked(
+        &self,
+        correlation: &mut Correlation,
+        to: u8,
+        data: &[u8],
+    ) -> Option<PressSend> {
+        let id = self.send_locked(correlation, bridge::PRESS_ID_PREFIX, to, data)??;
+        let deadline = tokio::time::Instant::now() + bridge::AETHER_SEND_WINDOW;
+        Some(PressSend { id, deadline })
+    }
+
+    fn send_locked(
+        &self,
+        correlation: &mut Correlation,
+        id_prefix: &str,
+        to: u8,
+        data: &[u8],
+    ) -> Option<Option<String>> {
         let counter = SEND_COUNTER.fetch_add(1, Ordering::Relaxed);
         let (topic, payload, id) = bridge::publish_send(&self.bridge, counter, id_prefix, to, data);
         if !self.publish_locked(topic, false, payload) {
@@ -337,19 +386,28 @@ impl Mqtt {
             tracing::warn!("MQTT disconnect queue full");
         }
     }
-}
-fn flush_setup(client: &AsyncClient, setup: &mut VecDeque<Setup>) {
-    while let Some(request) = setup.front() {
-        let result = match request {
-            Setup::Subscribe(topic) => client.try_subscribe(topic, QoS::AtLeastOnce),
-            Setup::Publish(topic, payload) => {
-                client.try_publish(topic, QoS::AtLeastOnce, true, payload.as_bytes())
-            }
-        };
-        if result.is_err() {
-            break;
+
+    fn flush_setup(&self, setup: &mut VecDeque<Setup>) {
+        if setup.is_empty() {
+            return;
         }
-        setup.pop_front();
+        let _guard = self
+            .ingress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while let Some(request) = setup.front() {
+            let result = match request {
+                Setup::Subscribe(topic) => self.client.try_subscribe(topic, QoS::AtLeastOnce),
+                Setup::Publish(topic, payload) => {
+                    self.client
+                        .try_publish(topic, QoS::AtLeastOnce, true, payload.as_bytes())
+                }
+            };
+            if result.is_err() {
+                break;
+            }
+            setup.pop_front();
+        }
     }
 }
 fn setup_messages(config: &Config, removed_roles: &[String]) -> VecDeque<Setup> {
@@ -858,6 +916,70 @@ mod tests {
 #[cfg(test)]
 mod failure_tests {
     use super::*;
+
+    #[test]
+    fn competing_setup_and_ordinary_publishes_never_split_a_press_pair() {
+        const PAIRS: usize = 2_000;
+        const PUBLISHERS: usize = 3;
+        let publishes = PAIRS * (2 + 2 * PUBLISHERS);
+        let bridge = BridgeConfig::Aether {
+            node: "cec-bridge".into(),
+            logical_address: 0,
+        };
+        let (mqtt, mut events) = Mqtt::test_bridge_transport(bridge, true, publishes);
+        let start = std::sync::Barrier::new(PUBLISHERS + 1);
+        let key = crate::cec::keys::key_by_name("down").unwrap();
+        std::thread::scope(|scope| {
+            let competing: [_; PUBLISHERS] = std::array::from_fn(|_| {
+                scope.spawn(|| {
+                    let mut published = 0;
+                    for _ in 0..PAIRS {
+                        start.wait();
+                        let mut setup =
+                            [Setup::Publish("choregos/status".into(), "online".into())].into();
+                        mqtt.flush_setup(&mut setup);
+                        published += usize::from(setup.is_empty());
+                        published += usize::from(mqtt.send(8, &[0x8f]).is_some());
+                    }
+                    published
+                })
+            });
+            let mut paired = 0;
+            for _ in 0..PAIRS {
+                start.wait();
+                paired += usize::from(
+                    mqtt.send_press_pair(4, key)
+                        .is_some_and(|pair| pair.released.is_some()),
+                );
+            }
+            for thread in competing {
+                assert_eq!(thread.join().unwrap(), PAIRS * 2);
+            }
+            assert_eq!(paired, PAIRS);
+        });
+
+        events.clean();
+        assert_eq!(events.pending.len(), publishes);
+        let mut next_is_release = false;
+        let mut pairs = 0;
+        for request in events.pending {
+            let rumqttc::Request::Publish(publish) = request else {
+                panic!("unexpected request");
+            };
+            let data = if publish.topic == "aether/cec-bridge/tx" {
+                serde_json::from_slice::<Value>(&publish.payload).unwrap()
+            } else {
+                Value::Null
+            };
+            if next_is_release {
+                assert_eq!(data["data"], "45");
+                assert_eq!(data["to"], 4);
+                pairs += 1;
+            }
+            next_is_release = data["data"] == "4402";
+        }
+        assert_eq!(pairs, PAIRS);
+    }
 
     #[test]
     fn replacement_adapters_never_reuse_send_ids_or_accept_old_outcomes() {

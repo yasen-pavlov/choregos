@@ -11,7 +11,11 @@ Deviations from DESIGN.md agreed in review. Newest first.
 - Resolve the verified address once on the engine task and use it for the
   release even during a takeover; otherwise the first player can be left with
   a held key and the second can receive a release for a key it never saw.
-  Use the bridge's per-send result and retry an unacknowledged release once.
+  A live check found the roughly one-second bridge round trip between a
+  press and a release could cause a held key to repeat. Hand both frames
+  over together, then match their results independently. Retry a failed
+  release once unless the bridge refused or negatively acknowledged both
+  frames.
 - The API does not expose power, volume, input-select, operand-taking codes or
   raw CEC; those remain the engine's or existing operator interfaces' concern.
 

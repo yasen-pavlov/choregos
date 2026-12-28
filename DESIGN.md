@@ -1089,24 +1089,29 @@ The JSON error format applies to requests the HTTP parser accepts.
   `{"role":"streamer","key":"down","pressed":"ack","released":"ack"}`.
 
 The runtime checks eligibility and captures the active source's address without
-yielding. It sends `44 <code>` and waits for the correlated result. On `nack` or
-`rejected` it does not release; on `ack` or an uncertain result it sends `45` to
-the captured address, and retries the release once if not acknowledged. Report
-the last release attempt. An uncertain press may have reached the device; a
-release prevents a held key. If the first release cannot be handed to the
-transport, retry once after one bridge correlation window. The executor
-guards shadow mode on every send: switching to shadow suppresses an unsent
-release (`not_sent`), with no wait when shadow or a changed bridge prevents the
-send. If the room is switched off mid-press without switching to shadow, the
-release may follow Standby.
+yielding. It hands `44 <code>` and then `45` to MQTT in one step, with distinct
+IDs and no intervening publish. Waiting for the press result first held the
+key for about a second in a live check, long enough for the device to repeat
+it. A release after a refused press is harmless. Each frame has its own
+correlation window starting at handoff; report the two results by ID, even
+when they arrive out of order.
 
-A caller disconnect does not cancel the sequence. On orderly shutdown, if a
-press is still in flight and no release has been handed to MQTT, try one
-release before flushing the trace. Do not send another release if one is
-already awaiting its result. Reply `send_failed`: `pressed` is the known
-status or `timeout`; `released` is `timeout` if a release was handed to MQTT
-and its result is unknown, or `not_sent` if shadow, a changed bridge or
-unavailable transport prevented the handoff.
+Retry an unacknowledged release once unless both frames were `nack` or
+`rejected`. The `released` status describes the last release attempt;
+`not_sent` does not mean that no earlier release was sent. If the press
+cannot be handed to MQTT, do not release; both frames are `not_sent`. If
+only the release could not be handed over, retry it once after one
+correlation window. The executor refuses the pair together in shadow mode
+or if the bridge changed; it also suppresses a retry in either case
+(`not_sent`). A retry uses the captured address and may follow Standby if
+the room is switched off without switching to shadow.
+
+A caller disconnect does not cancel the sequence. On orderly shutdown, only
+a release that was not handed to MQTT and is waiting to retry gets one
+attempt before the trace is flushed. Shutdown returns `send_failed` with
+known frame statuses, `timeout` for results still outstanding, and
+`not_sent` if the release could not be handed over. No press sends more than
+two releases, including on shutdown.
 
 Presses neither change role state nor append a decision; the trace records
 the sends and bridge outcomes on the ordinary bus path. Frame statuses are
