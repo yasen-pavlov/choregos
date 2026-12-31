@@ -1202,10 +1202,29 @@ trigger of its `api_show` decision. It runs the ordinary takeover (§5.4):
 wake the TV if needed, stop displaced roles according to their takeover
 policies, stop Sonos if playing and turn on the receiver if needed. The
 `takeover_settled` step selects the receiver input and applies the preset, with
-the same expectations and verdicts as manual takeover. It sends no Set Stream
-Path (`86`) and does not change the TV's own input. The request never wakes the
-selected console: in rest mode it returns `asleep`. Wake the console separately
-and wait for its probe to report awake before requesting `show`.
+the same expectations and verdicts as manual takeover. It ends with a CEC Set
+Stream Path (`86`) broadcast for the role's verified physical address. This
+asks the console to announce itself; it does not change the TV's own input.
+The request never wakes the selected console: in rest mode it returns
+`asleep`. Wake the console separately and wait for its probe to report awake
+before requesting `show`.
+
+If the console reports its address again, wait 1.5 seconds after its last
+matching report, then resend once for that burst. An arm already due at
+settle is served by the settle broadcast; a later one waits until at least
+1.5 seconds after that broadcast. The first broadcast can reach the bus before
+the receiver has taken the source call; the later sends cover that case.
+There are at most three broadcasts per show, all within `boot_s`. Each retry
+is recorded as `show_stream_path` under the `api_show` decision.
+
+The claim is cancelled, including any unsent settle broadcast, when the
+console announces itself or its probe reports standby. An unreachable sample
+alone does not cancel it. The claim also ends if the role goes Off, another
+role is selected, or the address is lost, changes, or is contested. Going
+offline, resyncing, reloading or switching to shadow also cancels it.
+
+The previous release cannot read state files containing the new `stream_path`
+timer kind. Restore the state backup before rolling back.
 
 The takeover clears the old start episode after recording the transition.
 A later announcement from the console is an ordinary On signal: a no-op while
@@ -1215,13 +1234,14 @@ rather than `already`; its episode can no longer expire and turn the room off.
 A pending preset for that role still runs.
 
 An awake console using event-based presence keeps the room on even if it never
-announces over CEC. It goes Off by the usual configured sleep frames (`9D`,
-`36`, `90 01`), or after an unbroken, trusted probe `standby` run of
-`standby_off_s` when that backstop is configured; `awake` and `unreachable`
-reset the run. The ordinary `off_delay_s` timer then releases the room. Rest
-can briefly make a console unreachable before standby is reported again,
-delaying the backstop. Closing a Remote Play session without putting the
-console into rest mode can leave the console awake and the room on. Presence
+announces over CEC. After it announces, its own configured sleep frames
+(`9D`, `36`, `90 01`) can turn the role Off. The probe backstop still covers
+a missing sleep frame: an unbroken, trusted `standby` run of `standby_off_s`
+if configured, reset by `awake` or `unreachable`. The ordinary `off_delay_s`
+timer then releases the room. Rest can briefly make a console unreachable
+before standby is reported again, delaying the backstop. Closing a Remote
+Play session without putting the console into rest mode can leave the
+console awake and the room on. Presence
 and all-off behavior are unchanged.
 
 Role power is not persisted. A restart during an unannounced shown session can

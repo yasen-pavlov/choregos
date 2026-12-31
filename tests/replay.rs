@@ -11179,19 +11179,13 @@ fn show_wakes_the_room_and_settles_like_manual_takeover() {
     let settle = 6001 + shown.config.timing.takeover_settle_ms;
     assert_show_inert(&mut shown, start, settle - 1, "console_b");
     let actions = verdict_event(&mut shown, start, settle, Event::Tick);
-    assert_eq!(
-        actions,
-        verdict_event(&mut manual, manual_start, settle, Event::Tick)
-    );
+    let mut expected = verdict_event(&mut manual, manual_start, settle, Event::Tick);
+    expected.push(show_stream_path_action());
+    assert_eq!(actions, expected);
     assert!(
         actions
             .iter()
             .any(|action| service(action, "select_source"))
-    );
-    assert!(
-        !actions
-            .iter()
-            .any(|action| matches!(action, Action::CecSend { .. }))
     );
     let decision = shown.decisions.last().unwrap();
     let expected = manual.decisions.last().unwrap();
@@ -11599,6 +11593,777 @@ fn show_stays_on_for_thirty_minutes_then_releases_on_trusted_probe_standby() {
     assert!(actions.contains(&Action::TvOff));
     assert!(actions.iter().any(|action| service(action, "turn_off")));
     assert_eq!(engine.decisions.last().unwrap().reason, "off_timer_expired");
+}
+
+const STREAM_PATH_SHOW_MS: u64 = 10_000;
+
+fn show_stream_path_action() -> Action {
+    Action::CecSend {
+        to: 15,
+        data: vec![0x86, 0x24, 0x00],
+    }
+}
+
+fn assert_no_stream_path(engine: &Engine, actions: &[Action]) {
+    assert!(!actions.iter().any(|action| matches!(
+        action, Action::CecSend { data, .. } if data.first() == Some(&0x86)
+    )));
+    assert!(
+        engine
+            .decisions
+            .iter()
+            .all(|row| row.reason != "show_stream_path")
+    );
+}
+
+fn stream_path_fixture(configure: impl FnOnce(&mut Config)) -> (Engine, Instant, u64) {
+    use choregos::{config::StartWake, state::ConsoleState::Awake};
+
+    let (mut engine, start) = console_engine(StartWake::Off, true);
+    configure(std::sync::Arc::make_mut(&mut engine.config));
+    console_sample(&mut engine, start, STREAM_PATH_SHOW_MS - 1, Awake);
+    let actions = show_console(&mut engine, start, STREAM_PATH_SHOW_MS);
+    assert_no_stream_path(&engine, &actions);
+    let [decision] = &engine.decisions[..] else {
+        panic!("expected exactly one initial decision");
+    };
+    assert_eq!(decision.reason, "api_show");
+    let parent = decision.id;
+    (engine, start, parent)
+}
+
+fn stream_path_report(engine: &mut Engine, start: Instant, offset: u64) -> Vec<Action> {
+    console_frame(
+        engine,
+        start,
+        STREAM_PATH_SHOW_MS + offset,
+        8,
+        15,
+        "84240004",
+    )
+}
+
+fn stream_path_tick(engine: &mut Engine, start: Instant, offset: u64) -> Vec<Action> {
+    verdict_event(engine, start, STREAM_PATH_SHOW_MS + offset, Event::Tick)
+}
+
+fn drain_without_stream_path(engine: &mut Engine, start: Instant, through: u64) {
+    drain_stream_path_deadlines(engine, start, through, assert_no_stream_path);
+}
+
+fn drain_quiet_show_deadlines(engine: &mut Engine, start: Instant, through: u64) {
+    drain_stream_path_deadlines(engine, start, through, |engine, actions| {
+        assert!(actions.is_empty(), "unexpected actions: {actions:?}");
+        assert!(engine.decisions.is_empty());
+    });
+}
+
+fn drain_stream_path_deadlines(
+    engine: &mut Engine,
+    start: Instant,
+    through: u64,
+    check: impl Fn(&Engine, &[Action]),
+) {
+    let end = start + Duration::from_millis(STREAM_PATH_SHOW_MS + through);
+    while let Some(due) = engine.next_deadline().filter(|due| *due <= end) {
+        let actions = verdict_event(
+            engine,
+            start,
+            due.duration_since(start).as_millis() as u64,
+            Event::Tick,
+        );
+        check(engine, &actions);
+        assert_ne!(
+            engine.next_deadline(),
+            Some(due),
+            "deadline did not advance"
+        );
+    }
+}
+
+fn assert_retry_deadline(engine: &mut Engine, start: Instant, offset: u64, parent: u64) {
+    drain_quiet_show_deadlines(engine, start, offset - 1);
+    assert_eq!(
+        engine.next_deadline(),
+        Some(start + Duration::from_millis(STREAM_PATH_SHOW_MS + offset))
+    );
+    let actions = stream_path_tick(engine, start, offset);
+    assert_eq!(actions, [show_stream_path_action()]);
+    let [decision] = &engine.decisions[..] else {
+        panic!("expected exactly one stream-path retry");
+    };
+    assert_eq!(decision.reason, "show_stream_path");
+    assert_eq!(
+        decision.trigger,
+        Trigger::Timer {
+            name: TimerKind::StreamPath
+        }
+    );
+    assert_eq!(decision.role.as_deref(), Some("console_b"));
+    assert_eq!(decision.parent, Some(parent));
+    assert_eq!((decision.from, decision.to), (None, None));
+    assert_eq!(decision.actions, actions);
+}
+
+fn assert_stream_path_settled(engine: &Engine, actions: &[Action], parent: u64) {
+    let decision = engine
+        .decisions
+        .iter()
+        .find(|row| row.reason == "takeover_settled")
+        .unwrap();
+    assert_eq!(decision.parent, Some(parent));
+    assert_eq!(decision.role.as_deref(), Some("console_b"));
+    assert_eq!(decision.actions.last(), Some(&show_stream_path_action()));
+    let path = show_stream_path_action();
+    assert_eq!(actions.iter().filter(|action| **action == path).count(), 1);
+}
+
+#[test]
+fn show_stream_path_follows_measured_registration_and_rest_timing() {
+    let (mut engine, start, parent) = stream_path_fixture(|_| {});
+    drain_quiet_show_deadlines(&mut engine, start, 1999);
+    assert_eq!(
+        engine.next_deadline(),
+        Some(start + Duration::from_millis(STREAM_PATH_SHOW_MS + 2000))
+    );
+    let actions = stream_path_tick(&mut engine, start, 2000);
+    assert_stream_path_settled(&engine, &actions, parent);
+    assert_eq!(
+        actions,
+        [
+            Action::HaCall {
+                domain: "media_player".into(),
+                service: "select_source".into(),
+                entity: engine.config.receiver.entity.clone(),
+                data: serde_json::json!({"source": "Console B"}),
+            },
+            Action::ha("script", "turn_on", "script.listening_day"),
+            show_stream_path_action(),
+        ]
+    );
+    assert_eq!(engine.decisions.len(), 1);
+    assert_eq!(engine.decisions[0].actions, actions);
+
+    // The bridge echoes its own send. The echo neither takes over nor closes the claim.
+    let echoed = console_frame(
+        &mut engine,
+        start,
+        STREAM_PATH_SHOW_MS + 2100,
+        0,
+        15,
+        "862400",
+    );
+    assert!(echoed.is_empty());
+    assert!(engine.decisions.is_empty());
+    assert_eq!(engine.bus.active_source, None);
+
+    for (reported, quiet) in [(3641, 5141), (8989, 10489)] {
+        drain_quiet_show_deadlines(&mut engine, start, reported);
+        assert!(stream_path_report(&mut engine, start, reported).is_empty());
+        assert!(engine.decisions.is_empty());
+        assert_retry_deadline(&mut engine, start, quiet, parent);
+    }
+    let answered = console_frame(
+        &mut engine,
+        start,
+        STREAM_PATH_SHOW_MS + 10609,
+        8,
+        15,
+        "822400",
+    );
+    assert!(answered.is_empty());
+    assert!(engine.decisions.is_empty());
+    assert_eq!(engine.bus.active_source, Some(0x2400));
+    assert_eq!(engine.intent.active_role.as_deref(), Some("console_b"));
+
+    assert!(stream_path_report(&mut engine, start, 20000).is_empty());
+    assert!(engine.decisions.is_empty());
+    let inactive_at = 161_600; // Rest +13.4 s, relative to the measured show.
+    drain_quiet_show_deadlines(&mut engine, start, inactive_at - 1);
+    let actions = console_frame(
+        &mut engine,
+        start,
+        STREAM_PATH_SHOW_MS + inactive_at,
+        8,
+        0,
+        "9D2400",
+    );
+    assert!(actions.is_empty());
+    let [decision] = &engine.decisions[..] else {
+        panic!("expected only the role's Off transition");
+    };
+    assert_eq!(decision.reason, "InactiveSource");
+    assert_eq!(
+        (decision.from, decision.to),
+        (Some(RolePower::On), Some(RolePower::Off))
+    );
+    assert!(decision.actions.is_empty());
+    let release = stream_path_tick(&mut engine, start, 164_600);
+    assert_eq!(
+        release,
+        [
+            Action::TvOff,
+            Action::ha("media_player", "turn_off", &engine.config.receiver.entity)
+        ]
+    );
+    assert_eq!(engine.decisions.last().unwrap().reason, "off_timer_expired");
+    assert_no_stream_path(&engine, &release);
+    drain_quiet_show_deadlines(&mut engine, start, 220_000);
+}
+
+#[test]
+fn show_stream_path_stops_on_each_console_announcement() {
+    for (to, announcement) in [(15, "822400"), (0, "04"), (0, "0D")] {
+        let (mut engine, start, parent) = stream_path_fixture(|_| {});
+        let actions = stream_path_tick(&mut engine, start, 2000);
+        assert_stream_path_settled(&engine, &actions, parent);
+        assert!(stream_path_report(&mut engine, start, 2300).is_empty());
+        assert_eq!(
+            engine.next_deadline(),
+            Some(start + Duration::from_millis(STREAM_PATH_SHOW_MS + 3800))
+        );
+        let actions = console_frame(
+            &mut engine,
+            start,
+            STREAM_PATH_SHOW_MS + 2400,
+            8,
+            to,
+            announcement,
+        );
+        assert!(actions.is_empty(), "{announcement}");
+        assert!(engine.decisions.is_empty(), "{announcement}");
+        assert!(stream_path_report(&mut engine, start, 2500).is_empty());
+        assert_ne!(
+            engine.next_deadline(),
+            Some(start + Duration::from_millis(STREAM_PATH_SHOW_MS + 3800))
+        );
+        assert_ne!(
+            engine.next_deadline(),
+            Some(start + Duration::from_millis(STREAM_PATH_SHOW_MS + 4000))
+        );
+        drain_without_stream_path(&mut engine, start, 6000);
+    }
+}
+
+#[test]
+fn show_stream_path_treats_standby_but_not_unreachable_as_a_stop() {
+    use choregos::state::ConsoleState::{Standby, Unreachable};
+
+    for sample in [Standby, Unreachable] {
+        let (mut engine, start, parent) = stream_path_fixture(|_| {});
+        assert!(console_sample(&mut engine, start, STREAM_PATH_SHOW_MS + 1000, sample).is_empty());
+        let actions = stream_path_tick(&mut engine, start, 2000);
+        if sample == Standby {
+            assert_no_stream_path(&engine, &actions);
+            assert_eq!(engine.decisions.last().unwrap().reason, "takeover_settled");
+            assert!(stream_path_report(&mut engine, start, 3000).is_empty());
+            drain_quiet_show_deadlines(&mut engine, start, 5000);
+        } else {
+            assert_stream_path_settled(&engine, &actions, parent);
+        }
+        assert_eq!(engine.roles["console_b"].power, RolePower::On);
+
+        let (mut engine, start, parent) = stream_path_fixture(|_| {});
+        let actions = stream_path_tick(&mut engine, start, 2000);
+        assert_stream_path_settled(&engine, &actions, parent);
+        assert!(stream_path_report(&mut engine, start, 3000).is_empty());
+        let armed = start + Duration::from_millis(STREAM_PATH_SHOW_MS + 4500);
+        assert_eq!(engine.next_deadline(), Some(armed));
+        assert!(console_sample(&mut engine, start, STREAM_PATH_SHOW_MS + 3500, sample).is_empty());
+        if sample == Standby {
+            assert_ne!(engine.next_deadline(), Some(armed));
+            drain_quiet_show_deadlines(&mut engine, start, 5000);
+        } else {
+            assert_retry_deadline(&mut engine, start, 4500, parent);
+        }
+        assert_eq!(engine.roles["console_b"].power, RolePower::On);
+    }
+}
+
+#[test]
+fn show_stream_path_does_not_close_on_view_on_from_a_different_address() {
+    use choregos::config::PowerEvent::{ImageViewOn, TextViewOn};
+
+    for announcement in ["04", "0D"] {
+        let (mut engine, start, parent) = stream_path_fixture(|config| {
+            let other = &mut config.device[0];
+            other
+                .on
+                .retain(|event| !matches!(event, ImageViewOn | TextViewOn));
+        });
+        let actions = stream_path_tick(&mut engine, start, 2000);
+        assert_stream_path_settled(&engine, &actions, parent);
+        assert!(stream_path_report(&mut engine, start, 3000).is_empty());
+        let actions = console_frame(
+            &mut engine,
+            start,
+            STREAM_PATH_SHOW_MS + 3500,
+            4,
+            0,
+            announcement,
+        );
+        assert!(actions.is_empty());
+        assert!(engine.decisions.is_empty());
+        assert_eq!(engine.intent.active_role.as_deref(), Some("console_b"));
+        assert_retry_deadline(&mut engine, start, 4500, parent);
+    }
+}
+
+#[test]
+fn show_stream_path_coalesces_bursts_and_caps_sends() {
+    let (mut engine, start, parent) = stream_path_fixture(|_| {});
+    let actions = stream_path_tick(&mut engine, start, 2000);
+    assert_stream_path_settled(&engine, &actions, parent);
+    for reported in [3000, 3900, 4600, 6000] {
+        drain_quiet_show_deadlines(&mut engine, start, reported);
+        assert!(stream_path_report(&mut engine, start, reported).is_empty());
+    }
+    assert_retry_deadline(&mut engine, start, 7500, parent);
+    drain_without_stream_path(&mut engine, start, 12000);
+
+    let (mut engine, start, parent) = stream_path_fixture(|_| {});
+    let actions = stream_path_tick(&mut engine, start, 2000);
+    assert_stream_path_settled(&engine, &actions, parent);
+    for (i, reported) in [3000, 7000, 11000, 15000].into_iter().enumerate() {
+        drain_without_stream_path(&mut engine, start, reported);
+        assert!(stream_path_report(&mut engine, start, reported).is_empty());
+        if i < 2 {
+            assert_retry_deadline(&mut engine, start, reported + 1500, parent);
+        }
+    }
+    drain_without_stream_path(&mut engine, start, 19000);
+}
+
+#[test]
+fn show_stream_path_retries_during_a_steady_two_second_registration_cycle() {
+    let (mut engine, start, parent) = stream_path_fixture(|_| {});
+    let actions = stream_path_tick(&mut engine, start, 2000);
+    assert_stream_path_settled(&engine, &actions, parent);
+    for (reported, quiet) in [(2500, 4000), (4500, 6000)] {
+        assert!(stream_path_report(&mut engine, start, reported).is_empty());
+        assert_retry_deadline(&mut engine, start, quiet, parent);
+    }
+    assert!(stream_path_report(&mut engine, start, 6500).is_empty());
+    drain_quiet_show_deadlines(&mut engine, start, 8000);
+}
+
+#[test]
+fn show_stream_path_before_settle_keeps_only_a_future_arm() {
+    for (settle_ms, reported, retry) in [
+        (4000, 1000, None),
+        (2000, 1, None),
+        (2000, 100, None),
+        (2000, 1900, Some(3500)),
+        (1000, 1, Some(2500)),
+        (1000, 100, Some(2500)),
+    ] {
+        let (mut engine, start, parent) = stream_path_fixture(|config| {
+            config.timing.takeover_settle_ms = settle_ms;
+        });
+        assert!(stream_path_report(&mut engine, start, reported).is_empty());
+        drain_without_stream_path(&mut engine, start, settle_ms - 1);
+        assert_eq!(
+            engine.next_deadline(),
+            Some(start + Duration::from_millis(STREAM_PATH_SHOW_MS + settle_ms))
+        );
+        let actions = stream_path_tick(&mut engine, start, settle_ms);
+        assert_stream_path_settled(&engine, &actions, parent);
+        if let Some(retry) = retry {
+            assert_retry_deadline(&mut engine, start, retry, parent);
+        }
+        drain_without_stream_path(&mut engine, start, 6000);
+    }
+}
+
+#[test]
+fn show_stream_path_cannot_send_at_or_after_boot_expiry() {
+    // Includes an arm due on the expiry boundary and an 84 after expiry.
+    for reported in [28500, 30001] {
+        let (mut engine, start, parent) = stream_path_fixture(|_| {});
+        let actions = stream_path_tick(&mut engine, start, 2000);
+        assert_stream_path_settled(&engine, &actions, parent);
+        drain_without_stream_path(&mut engine, start, reported - 1);
+        assert!(stream_path_report(&mut engine, start, reported).is_empty());
+        drain_without_stream_path(&mut engine, start, reported + 1500);
+        assert!(stream_path_report(&mut engine, start, 33000).is_empty());
+        drain_without_stream_path(&mut engine, start, 39000);
+    }
+
+    let (mut engine, start, _) = stream_path_fixture(|config| {
+        config.timing.takeover_settle_ms = 30000;
+    });
+    let actions = stream_path_tick(&mut engine, start, 30000);
+    assert_eq!(engine.decisions.last().unwrap().reason, "takeover_settled");
+    assert_no_stream_path(&engine, &actions);
+}
+
+#[test]
+fn show_stream_path_ignores_reports_from_another_address_or_with_a_different_pa() {
+    let (mut engine, start, parent) = stream_path_fixture(|_| {});
+    let actions = stream_path_tick(&mut engine, start, 2000);
+    assert_stream_path_settled(&engine, &actions, parent);
+    let actions = console_frame(
+        &mut engine,
+        start,
+        STREAM_PATH_SHOW_MS + 3000,
+        4,
+        15,
+        "84210004",
+    );
+    assert!(actions.is_empty());
+    drain_without_stream_path(&mut engine, start, 5100);
+    assert!(stream_path_report(&mut engine, start, 5500).is_empty());
+    assert_retry_deadline(&mut engine, start, 7000, parent);
+
+    let actions = console_frame(
+        &mut engine,
+        start,
+        STREAM_PATH_SHOW_MS + 8000,
+        8,
+        15,
+        "84250004",
+    );
+    assert_no_stream_path(&engine, &actions);
+    drain_without_stream_path(&mut engine, start, 10000);
+}
+
+#[test]
+fn show_stream_path_drops_an_armed_retry_on_room_and_binding_changes() {
+    #[derive(Debug, Clone, Copy)]
+    enum Close {
+        InactiveSource,
+        ManualStandby,
+        AllOff,
+        Displaced,
+        NewActiveWithoutStop,
+        Reload,
+        Shadow,
+        Resync,
+        BridgeOffline,
+        ForgetBinding,
+        MoveBinding,
+        Conflict,
+    }
+    use Close::{
+        AllOff, BridgeOffline, Conflict, Displaced, ForgetBinding, InactiveSource, ManualStandby,
+        MoveBinding, NewActiveWithoutStop, Reload, Resync, Shadow,
+    };
+
+    for close in [
+        InactiveSource,
+        ManualStandby,
+        AllOff,
+        Displaced,
+        NewActiveWithoutStop,
+        Reload,
+        Shadow,
+        Resync,
+        BridgeOffline,
+        ForgetBinding,
+        MoveBinding,
+        Conflict,
+    ] {
+        let (mut engine, start, parent) = stream_path_fixture(|config| {
+            if matches!(close, NewActiveWithoutStop) {
+                config.device[2].takeover = Takeover::None;
+            }
+        });
+        let actions = stream_path_tick(&mut engine, start, 2000);
+        assert_stream_path_settled(&engine, &actions, parent);
+        let actions = stream_path_report(&mut engine, start, 2400);
+        assert!(actions.is_empty());
+        let armed = start + Duration::from_millis(STREAM_PATH_SHOW_MS + 3900);
+        assert_eq!(engine.next_deadline(), Some(armed));
+
+        let at = STREAM_PATH_SHOW_MS + 2500;
+        let event = match close {
+            Reload => Event::ConfigReloaded(engine.config.clone()),
+            Shadow => Event::Command(Command::SetMode(Mode::Shadow)),
+            Resync => Event::Command(Command::Resync),
+            BridgeOffline => Event::BridgeOffline,
+            ForgetBinding => Event::Command(Command::Forget(8)),
+            ManualStandby => Event::Command(Command::Standby("console_b".into())),
+            AllOff => Event::Command(Command::AllOff),
+            InactiveSource => Event::Frame(Frame::from_hex(8, 0, "9D2400").unwrap()),
+            Displaced | NewActiveWithoutStop => Event::Frame(Frame::from_hex(4, 0, "04").unwrap()),
+            MoveBinding => Event::Frame(Frame::from_hex(9, 15, "84240004").unwrap()),
+            Conflict => {
+                console_frame(&mut engine, start, at - 1, 9, 15, "84250004");
+                Event::Frame(Frame::from_hex(9, 15, "87080046").unwrap())
+            }
+        };
+        let actions = verdict_event(&mut engine, start, at, event);
+        assert_no_stream_path(&engine, &actions);
+        assert_ne!(engine.next_deadline(), Some(armed), "{close:?}");
+        match close {
+            NewActiveWithoutStop => {
+                assert_eq!(engine.roles["console_b"].power, RolePower::On);
+                assert_eq!(engine.intent.active_role.as_deref(), Some("streamer"));
+            }
+            MoveBinding => {
+                assert_eq!(engine.identity.roles.get("console_b"), Some(&9));
+                assert_eq!(engine.roles["console_b"].power, RolePower::On);
+            }
+            Conflict => {
+                assert!(engine.identity.blocked.contains("console_b"));
+                // Recover the old binding without needing a new `show`.
+                verdict_event(
+                    &mut engine,
+                    start,
+                    at + 1,
+                    Event::Command(Command::Forget(9)),
+                );
+                assert_eq!(engine.identity.roles.get("console_b"), Some(&8));
+            }
+            _ => {}
+        }
+
+        let la = if matches!(close, MoveBinding) { 9 } else { 8 };
+        let actions = console_frame(&mut engine, start, at + 200, la, 15, "84240004");
+        assert_no_stream_path(&engine, &actions);
+        let rearmed = start + Duration::from_millis(at + 1700);
+        assert_ne!(engine.next_deadline(), Some(rearmed), "{close:?}");
+        drain_without_stream_path(&mut engine, start, 11000);
+    }
+}
+
+#[test]
+fn show_stream_path_drops_the_claim_on_probe_standby_or_presence_timeout() {
+    use choregos::{
+        config::{Presence, ProbeConfig},
+        state::ConsoleState::Standby,
+    };
+
+    for (probe, simultaneous_retry) in [(true, false), (false, false), (false, true)] {
+        let (mut engine, start, parent) = stream_path_fixture(|config| {
+            let device = &mut config.device[2];
+            if probe {
+                let Some(ProbeConfig::Ps5 { standby_off_s, .. }) = &mut device.probe else {
+                    panic!("console fixture needs a probe");
+                };
+                *standby_off_s = 10;
+            } else {
+                device.presence = Presence::Poll;
+                config.timing.presence_poll_s = 1;
+                config.timing.presence_misses = 1;
+            }
+        });
+        if !probe {
+            let actions = stream_path_tick(&mut engine, start, 1000);
+            assert_eq!(actions, [Action::PresencePoll { la: 8 }]);
+            if simultaneous_retry {
+                let reply =
+                    console_frame(&mut engine, start, STREAM_PATH_SHOW_MS + 1500, 8, 0, "9000");
+                assert!(reply.is_empty());
+            } else {
+                // Re-registration resets presence; arm before the last poll.
+                assert!(stream_path_report(&mut engine, start, 1900).is_empty());
+            }
+        }
+        let actions = stream_path_tick(&mut engine, start, 2000);
+        assert_stream_path_settled(&engine, &actions, parent);
+        let (off, actions) = if probe {
+            let standby = STREAM_PATH_SHOW_MS + 3000;
+            console_sample(&mut engine, start, standby, Standby);
+            drain_without_stream_path(&mut engine, start, 12500);
+            assert!(stream_path_report(&mut engine, start, 12500).is_empty());
+            (
+                13000,
+                console_sample(&mut engine, start, standby + 10000, Standby),
+            )
+        } else {
+            assert!(actions.contains(&Action::PresencePoll { la: 8 }));
+            let off = if simultaneous_retry {
+                // 84 re-arms the retry for 4 s and clears the 2 s poll.
+                // With no reply to the 3 s poll, both timers are due at 4 s.
+                assert!(stream_path_report(&mut engine, start, 2500).is_empty());
+                assert_eq!(
+                    stream_path_tick(&mut engine, start, 3000),
+                    [Action::PresencePoll { la: 8 }]
+                );
+                4000
+            } else {
+                3000
+            };
+            assert_eq!(
+                engine.next_deadline(),
+                Some(start + Duration::from_millis(STREAM_PATH_SHOW_MS + off))
+            );
+            (off, stream_path_tick(&mut engine, start, off))
+        };
+        let [decision] = &engine.decisions[..] else {
+            panic!(
+                "expected only the Off transition, got {:?}",
+                engine.decisions
+            );
+        };
+        assert!(
+            actions.is_empty(),
+            "unexpected actions after Off: {actions:?}"
+        );
+        assert_eq!(
+            decision.reason,
+            if probe {
+                "probe_standby"
+            } else {
+                "presence_timeout"
+            }
+        );
+        assert_eq!(engine.roles["console_b"].power, RolePower::Off);
+        assert!(stream_path_report(&mut engine, start, off + 100).is_empty());
+        let room_off = engine.config.timing.off_delay_s * 1000;
+        drain_without_stream_path(&mut engine, start, off + room_off - 1);
+        assert_eq!(
+            engine.next_deadline(),
+            Some(start + Duration::from_millis(STREAM_PATH_SHOW_MS + off + room_off))
+        );
+        drain_without_stream_path(&mut engine, start, off + room_off);
+    }
+}
+
+#[test]
+fn show_stream_path_does_not_survive_a_late_announcement_after_displacement() {
+    use choregos::{
+        config::ProbeConfig,
+        state::ConsoleState::{Standby, Unreachable},
+    };
+
+    let (mut engine, start, parent) = stream_path_fixture(|config| {
+        let console = &mut config.device[2];
+        console.takeover = Takeover::None;
+        let Some(ProbeConfig::Ps5 { rest_s, .. }) = &mut console.probe else {
+            panic!("console fixture needs a probe");
+        };
+        *rest_s = 5;
+    });
+    let actions = stream_path_tick(&mut engine, start, 2000);
+    assert_stream_path_settled(&engine, &actions, parent);
+    console_sample(&mut engine, start, STREAM_PATH_SHOW_MS + 2500, Standby);
+    drain_without_stream_path(&mut engine, start, 7400);
+    assert!(stream_path_report(&mut engine, start, 7400).is_empty());
+    console_sample(&mut engine, start, STREAM_PATH_SHOW_MS + 7600, Unreachable);
+    console_frame(&mut engine, start, STREAM_PATH_SHOW_MS + 7650, 4, 0, "04");
+    assert_eq!(engine.roles["console_b"].power, RolePower::On);
+    console_sample(&mut engine, start, STREAM_PATH_SHOW_MS + 7700, Unreachable);
+    let actions = console_frame(&mut engine, start, STREAM_PATH_SHOW_MS + 7800, 8, 0, "0D");
+    assert_eq!(engine.decisions.last().unwrap().reason, "late_announcement");
+    assert_eq!(engine.roles["console_b"].power, RolePower::Off);
+    assert_eq!(
+        actions,
+        [Action::CecSend {
+            to: 15,
+            data: vec![0x86, 0x21, 0x00]
+        }]
+    );
+    // The existing reversal names the winner, never the displaced show's role.
+    assert!(stream_path_report(&mut engine, start, 7900).is_empty());
+    drain_without_stream_path(&mut engine, start, 10000);
+}
+
+#[test]
+fn show_stream_path_needs_a_live_unannounced_role_at_settle() {
+    for prior_frame in ["9D2400", "0D"] {
+        let (mut engine, start, _) = stream_path_fixture(|_| {});
+        assert!(stream_path_report(&mut engine, start, 1100).is_empty());
+        let actions = console_frame(
+            &mut engine,
+            start,
+            STREAM_PATH_SHOW_MS + 1200,
+            8,
+            0,
+            prior_frame,
+        );
+        assert!(actions.is_empty());
+        assert!(stream_path_report(&mut engine, start, 1300).is_empty());
+        let actions = stream_path_tick(&mut engine, start, 2000);
+        assert_no_stream_path(&engine, &actions);
+        assert_eq!(
+            engine
+                .decisions
+                .iter()
+                .any(|row| row.reason == "takeover_settled"),
+            prior_frame == "0D",
+            "the ordinary settle is suppressed only after Off"
+        );
+        drain_without_stream_path(&mut engine, start, 5000);
+    }
+
+    let (mut engine, start, _) = stream_path_fixture(|_| {});
+    engine.bus.entries.get_mut(&8).unwrap().physical = None;
+    let actions = stream_path_tick(&mut engine, start, 2000);
+    assert_no_stream_path(&engine, &actions);
+    stream_path_report(&mut engine, start, 3000);
+    drain_without_stream_path(&mut engine, start, 5100);
+}
+
+#[test]
+fn already_show_does_not_open_a_stream_path_claim() {
+    use choregos::{config::StartWake, state::ConsoleState::Awake};
+
+    let (mut engine, start) = console_engine(StartWake::Off, true);
+    verdict_event(
+        &mut engine,
+        start,
+        STREAM_PATH_SHOW_MS - 3000,
+        Event::Command(Command::Takeover("console_b".into())),
+    );
+    drain_without_stream_path(&mut engine, start, 0);
+    console_sample(&mut engine, start, STREAM_PATH_SHOW_MS, Awake);
+    assert_show_inert(&mut engine, start, STREAM_PATH_SHOW_MS, "console_b");
+    assert!(stream_path_report(&mut engine, start, 3000).is_empty());
+    drain_without_stream_path(&mut engine, start, 10000);
+}
+
+#[test]
+fn on_to_on_show_arms_stream_path_and_a_new_show_starts_a_fresh_claim() {
+    use choregos::{config::StartWake, state::ConsoleState::Awake};
+
+    let (mut engine, start) = console_engine(StartWake::Off, true);
+    let config = std::sync::Arc::make_mut(&mut engine.config);
+    config.device[0].verify_standby = false;
+    config.device[2].takeover = Takeover::None;
+    console_frame(&mut engine, start, 5000, 8, 0, "0D");
+    verdict_event(&mut engine, start, 7000, Event::Tick);
+    console_frame(&mut engine, start, 7500, 4, 0, "04");
+    verdict_event(&mut engine, start, 9500, Event::Tick);
+    console_sample(&mut engine, start, STREAM_PATH_SHOW_MS - 1, Awake);
+
+    show_console(&mut engine, start, STREAM_PATH_SHOW_MS);
+    let decision = engine.decisions.last().unwrap();
+    assert_eq!(decision.reason, "api_show");
+    assert_eq!(
+        (decision.from, decision.to),
+        (Some(RolePower::On), Some(RolePower::On))
+    );
+    let parent = decision.id;
+    let actions = stream_path_tick(&mut engine, start, 2000);
+    assert_stream_path_settled(&engine, &actions, parent);
+    stream_path_report(&mut engine, start, 2300);
+    assert_retry_deadline(&mut engine, start, 3800, parent);
+    stream_path_report(&mut engine, start, 4500);
+
+    console_frame(
+        &mut engine,
+        start,
+        STREAM_PATH_SHOW_MS + 4600,
+        8,
+        0,
+        "9D2400",
+    );
+    show_console(&mut engine, start, STREAM_PATH_SHOW_MS + 5000);
+    let next = engine.decisions.last().unwrap();
+    assert_eq!(next.reason, "api_show");
+    assert_ne!(next.id, parent);
+    let parent = next.id;
+    drain_without_stream_path(&mut engine, start, 6999);
+    let actions = stream_path_tick(&mut engine, start, 7000);
+    assert_stream_path_settled(&engine, &actions, parent);
+    for reported in [7300, 9600] {
+        drain_without_stream_path(&mut engine, start, reported);
+        stream_path_report(&mut engine, start, reported);
+        assert_retry_deadline(&mut engine, start, reported + 1500, parent);
+    }
+    drain_without_stream_path(&mut engine, start, 15000);
 }
 
 fn assert_room_stays_on(engine: &Engine, actions: &[Action]) {

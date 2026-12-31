@@ -31,7 +31,9 @@ use std::{
 mod expectations;
 mod identity_rows;
 mod start;
+mod stream_path;
 use expectations::PendingDecision;
+use stream_path::StreamPathClaim;
 /// HA attributes read by the decision engine and therefore needed in replay traces.
 pub const HA_ATTRS: &[&str] = &["source"];
 
@@ -417,6 +419,7 @@ pub struct Engine {
     off_at: Option<Instant>,
     settle: Option<(Instant, String, bool, u64)>,
     show_busy_until: Option<Instant>,
+    stream_path: Option<StreamPathClaim>,
     standby_verifications: Vec<StandbyVerification>,
     signals: BTreeMap<u8, Vec<PowerEvent>>,
     resync_at: Option<Instant>,
@@ -472,6 +475,7 @@ impl Engine {
             off_at: None,
             settle: None,
             show_busy_until: None,
+            stream_path: None,
             standby_verifications: vec![],
             signals: BTreeMap::new(),
             resync_at: None,
@@ -545,6 +549,7 @@ impl Engine {
             .filter_map(|(_, r)| r.poll_at)
             .chain(self.off_at)
             .chain(self.settle.as_ref().map(|s| s.0))
+            .chain(self.stream_path_deadline())
             .chain(
                 self.standby_verifications
                     .iter()
@@ -646,6 +651,7 @@ impl Engine {
         self.attach_command_stops(command_stops.as_deref().unwrap_or(&[]));
         actions.extend(self.resolve_startup_signal());
         actions.extend(self.expire_console_starts());
+        self.discard_invalid_stream_path(now);
         actions.extend(self.timers(now, wall));
         self.note_sent_actions(&actions);
         self.evaluate_expectations(now);
@@ -718,6 +724,7 @@ impl Engine {
 
     fn handle_bridge_offline(&mut self) -> Vec<Action> {
         self.bridge_online = false;
+        self.stream_path = None;
         self.cancel_cec_expectations();
         self.standby_verifications.clear();
         vec![]
@@ -773,6 +780,7 @@ impl Engine {
     }
 
     fn handle_config_reloaded(&mut self, config: Arc<Config>, now: Instant) -> Vec<Action> {
+        self.stream_path = None;
         self.release_unconfirmed_starts();
         self.cancel_reconfigured_expectations(&config);
         let bridge_changed = self.config.bridge != config.bridge;
@@ -988,6 +996,7 @@ impl Engine {
         }
         self.release_lost_roles(previous_roles, now, actions);
         let signal = self.signal(frame);
+        self.observe_stream_path_frame(frame, signal, now);
         let signal = if self.hold_startup_signal(frame, signal) {
             None
         } else {
@@ -1191,6 +1200,8 @@ impl Engine {
         // Keep the start episode available for the decision's parent, then
         // discard it so neither expiry nor late arbitration can act on it.
         self.roles.get_mut(role).expect("configured role").start = None;
+        let parent = self.settle.as_ref().expect("show schedules a settle").3;
+        self.open_stream_path_claim(role, parent, now);
         actions
     }
 
@@ -1204,6 +1215,7 @@ impl Engine {
 
     fn command_set_mode(&mut self, mode: Mode) {
         if mode == Mode::Shadow {
+            self.stream_path = None;
             self.release_unconfirmed_starts();
         }
         Arc::make_mut(&mut self.config).mode = mode;
@@ -1310,6 +1322,7 @@ impl Engine {
         }
     }
     fn resync(&mut self, now: Instant) -> Vec<Action> {
+        self.stream_path = None;
         self.discard_startup_holds();
         self.warming = true;
         self.resync_at = Some(now);
@@ -1611,6 +1624,7 @@ impl Engine {
         self.poll_presence(now, &mut actions);
         self.trigger = Some(DecisionTrigger::Timer(TimerKind::StandbyVerification));
         self.verify_standby(now, &mut actions);
+        self.retry_stream_path(now, &mut actions);
         actions
     }
 
@@ -1719,6 +1733,7 @@ impl Engine {
         if preset && let Some(script) = self.preset(wall) {
             actions.push(Action::ha("script", "turn_on", script));
         }
+        actions.extend(self.settle_stream_path(now));
         self.record(
             Some(role),
             None,

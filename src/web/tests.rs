@@ -3077,9 +3077,10 @@ async fn old_routes_are_gone_and_navigation_points_at_the_recorder() {
     );
     let glossary = body(h.get("/recorder/glossary", Some(&cookie)).await).await;
     assert!(glossary.contains("<dt id=\"r-off_timer_expired\"><a class=\"mono\" href=\"/recorder?reason=off_timer_expired\">off_timer_expired</a></dt>"));
-    assert_eq!(glossary.matches("<dt id=\"r-").count(), 43);
+    assert_eq!(glossary.matches("<dt id=\"r-").count(), 44);
     for literal in [
         "api_show",
+        "show_stream_path",
         "command_resync",
         "identity_moved",
         "identity_replaced",
