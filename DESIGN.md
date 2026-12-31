@@ -440,6 +440,10 @@ In order, as `Action`s:
 3. If Sonos state is `playing`: `HaCall{media_player.media_stop, sonos.entity}`.
 4. `HaCall{media_player.turn_on, receiver}` if room intent is Off **or** receiver not `on`; `receiver_was_off` uses that same rule. Then after `takeover_settle_ms`: `HaCall{media_player.select_source, receiver, {source}}` if `select_source` and current receiver source ≠ `source`; then `HaCall{script.turn_on, preset_for(now)}` — the preset only runs when `receiver_was_off` or the active role changed.
 Takeovers are idempotent: a repeated On for the same role with no state change does nothing.
+An accepted machine `show` uses these same actions and expectations. It can
+also take over for an On role that is inactive or was switched on by an
+unconfirmed early wake (an On-to-On `api_show` row). A pending preset for the
+same role carries over to the new settle.
 
 `cec_pause_standby` uses deck-control Play: Still rather than the user-control Pause key: keys sent by the TV can make the displaced source assert Active Source and briefly steal the input. Play: Still pauses without that activation side effect, allowing directed Standby to be honoured during playback.
 
@@ -464,7 +468,11 @@ shadow are unchanged; independent probe confirmation does not stop retries.
 Boot evidence bounds start time to `(last Standby send, first Unreachable send]`.
 A console is provably newer only if `last_standby > active_role.on_since`;
 older or ambiguous intervals favor the active role. Idle cadence is the ordering
-resolution (one-second polling provides one-second resolution).
+resolution (one-second polling provides one-second resolution). An explicit
+`show` outranks that ordering for the selected console: it clears the start
+episode after the transition. A later On announcement is then an ordinary On
+signal, not a `late_announcement`. It does nothing while the role is On and
+can take over again if the role went Off in the meantime.
 Within `boot_s`, a losing On announcement records `late_announcement`, releases
 the loser (including a still-On role; record its actual from state), and stops it
 per policy. Then broadcast `86 <winner PA>` if verified/known. Select the winner's
@@ -1031,6 +1039,7 @@ impl AppState {
     pub fn snapshot(&self) -> Snapshot;                 // cheap clone of everything the UI renders
     pub fn subscribe(&self) -> broadcast::Receiver<UiEvent>; // Frame | Decision only
     pub async fn command(&self, cmd: Command) -> Result<(), CommandError>;
+    pub async fn show(&self, role: &str) -> Result<ShowResult, ShowError>;
     pub fn config_text(&self) -> String;                // running config's text; environment secrets never serialized
     pub async fn read_config(&self) -> Result<String, ConfigError>; // the file on disk now, read by the runtime
     pub async fn save_config(&self, text: &str, expected: u64) -> Result<(), ConfigError>; // runtime::config_hash of the text read; validate + re-read + compare (else Changed) + atomic write + reload
@@ -1039,7 +1048,7 @@ impl AppState {
 }
 pub struct Snapshot { pub mode: Mode, pub warming: bool, pub bridge_online: bool, pub bridge_logical_address: u8, pub bridge_max_raw_bytes: usize /* selected adapter's raw-send limit */, pub bridge_bus: Option<String> /* aether: ok | stuck_low | no_pullup */, pub bridge_telemetry: Option<BridgeTelemetry> /* stale_after_s per adapter */, pub roles: Vec<RoleView>, pub bus: Vec<BusEntryView>, pub ha: HaView, pub active_role: Option<String>, pub intent: RoomIntent, pub tv_direct: Option<(DirectPower, DateTime<Utc>)>, pub receiver_direct: Option<(DirectPower, DateTime<Utc>)>, pub conflicts: Vec<Conflict>, pub recent_frames: VecDeque<FrameView> /* direction Received | Sent | Local; ack: Option<bool> */, pub decisions: VecDeque<DecisionView>, pub connections: Health }
 pub enum UiEvent { Frame(FrameView), Decision(DecisionView), Verdict { id: u64, verdict: Verdict, expectations: Vec<Expectation> } } // publish updated snapshot before events
-pub enum Command { AllOff, Resync, SetMode(Mode), Identify(u8), Forget(u8), SendRaw { to: u8, data: Vec<u8> }, Takeover(String), Standby(String) }
+pub enum Command { AllOff, Resync, SetMode(Mode), Identify(u8), Forget(u8), SendRaw { to: u8, data: Vec<u8> }, Takeover(String), Show(String), Standby(String) }
 
 // src/web/mod.rs  (ui owns; core mounts)
 pub fn router(state: AppState) -> axum::Router;
@@ -1157,3 +1166,66 @@ volume and mute (`41`–`43`, `65`, `66`) have a separate forwarding path. Input
 selection (`34`, `69`) and operand-taking functions (`60`–`68`, `6A`) are not
 remote keys exposed by this API. Sending only to the active source keeps a
 key such as Pause from letting a displaced player steal the input.
+
+### Put an awake role on the TV
+
+`POST /api/v1/show` uses the same content-type, 1 KiB and JSON object rules as
+`press`. The body is `{"role":"console_b"}`; `role` must be a non-empty
+string. Invalid bodies, including an empty role, get `400 bad_request`.
+
+- `200 {"role":"console_b","result":"taken","decision":123}` means the engine
+  made decision 123, not that the picture is already visible. `GET /api/v1/state`
+  now reports this `active_role` and the role's `power` is `on`.
+- `200 {"role":"console_b","result":"already"}` means the role was On and already
+  active, not just temporarily On from an unconfirmed early wake. There is no
+  decision, trace row or action.
+
+After authentication and body validation, the engine task checks eligibility
+in this order before either success:
+
+| HTTP | `error` | When |
+| --- | --- | --- |
+| 404 | `unknown_role` | The role is not configured. |
+| 503 | `unavailable` | The runtime is not attached, the bridge is offline, or the engine did not take the request within 5 seconds. |
+| 409 | `unsupported` | The role has no power probe. |
+| 409 | `shadow` | The engine is in shadow mode. |
+| 409 | `not_ready` | The engine is warming or resyncing, or the role has an identity conflict or no verified address. |
+| 409 | `asleep` | The latest probe is not `awake`; the response includes `probe: "standby"` or `probe: "unreachable"`. An absent sample or one whose query was sent more than `max(10 s, 3 × idle_poll_s)` ago returns `probe: "unknown"`. |
+| 409 | `busy` | A previous `show` was taken less than `takeover_settle_ms` ago. An all-off in between does not shorten this interval. |
+
+A refusal changes nothing and sends nothing. A queued request past its deadline
+or whose caller disconnected before admission is discarded without handling.
+Disconnecting after admission does not cancel it.
+
+A taken request records `Command::Show` in `choregos/command` and as the
+trigger of its `api_show` decision. It runs the ordinary takeover (§5.4):
+wake the TV if needed, stop displaced roles according to their takeover
+policies, stop Sonos if playing and turn on the receiver if needed. The
+`takeover_settled` step selects the receiver input and applies the preset, with
+the same expectations and verdicts as manual takeover. It sends no Set Stream
+Path (`86`) and does not change the TV's own input. The request never wakes the
+selected console: in rest mode it returns `asleep`. Wake the console separately
+and wait for its probe to report awake before requesting `show`.
+
+The takeover clears the old start episode after recording the transition.
+A later announcement from the console is an ordinary On signal: a no-op while
+the role is On, or a new takeover if it went Off. With `start_wake = "act"`, an
+active role from an unconfirmed early wake produces a taken On-to-On decision
+rather than `already`; its episode can no longer expire and turn the room off.
+A pending preset for that role still runs.
+
+An awake console using event-based presence keeps the room on even if it never
+announces over CEC. It goes Off by the usual configured sleep frames (`9D`,
+`36`, `90 01`), or after an unbroken, trusted probe `standby` run of
+`standby_off_s` when that backstop is configured; `awake` and `unreachable`
+reset the run. The ordinary `off_delay_s` timer then releases the room. Rest
+can briefly make a console unreachable before standby is reported again,
+delaying the backstop. Closing a Remote Play session without putting the
+console into rest mode can leave the console awake and the room on. Presence
+and all-off behavior are unchanged.
+
+Role power is not persisted. A restart during an unannounced shown session can
+leave the room on with the role Off, so putting the console into rest mode
+then switches nothing off. A new `show`, an ordinary start or all-off repairs
+this. `show` still requires a verified address after restart; if the console is
+not visible on the bus, it returns `not_ready` until the address is verified.

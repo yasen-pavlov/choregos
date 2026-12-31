@@ -19,7 +19,7 @@ use crate::{
     state::{
         AppState, BridgeTelemetry, BusEntryView, Command, CommandError, ConsoleState, DecisionView,
         FrameDirection, FrameView, HaEntityView, HaView, Mode, PressError, PressResult, RolePower,
-        RoleView, Snapshot, UiEvent,
+        RoleView, ShowError, ShowOutcome, ShowResult, Snapshot, UiEvent,
     },
 };
 use chrono::{DateTime, Utc};
@@ -42,11 +42,21 @@ pub(crate) enum Request {
         role: Option<String>,
         reply: oneshot::Sender<Result<PressResult, PressError>>,
     },
+    Show {
+        role: String,
+        deadline: tokio::time::Instant,
+        reply: ShowReply,
+    },
     /// The configuration file as it is on disk now.
     ReadConfig(oneshot::Sender<Result<String, ConfigError>>),
     /// Writes the text when the file's `config_hash` still equals the expected hash.
     SaveConfig(String, u64, oneshot::Sender<Result<(), ConfigError>>),
 }
+pub(crate) struct ShowReply {
+    pub(crate) accepted: oneshot::Sender<()>,
+    pub(crate) result: oneshot::Sender<Result<ShowResult, ShowError>>,
+}
+
 pub(crate) enum Input {
     Event(Event),
     BridgeTelemetry(BridgeTelemetry),
@@ -554,6 +564,15 @@ impl Runtime {
                 }
                 return Ok(());
             }
+            Input::Request(Request::Show {
+                role,
+                deadline,
+                reply,
+            }) => {
+                self.handle_show_request(role, deadline, reply, now, wall)
+                    .await;
+                return Ok(());
+            }
             Input::Request(Request::ReadConfig(reply)) => {
                 let _ = reply.send(read_config(&self.path).await);
                 return Ok(());
@@ -617,6 +636,52 @@ impl Runtime {
         }
     }
 
+    async fn handle_show_request(
+        &mut self,
+        role: String,
+        deadline: tokio::time::Instant,
+        reply: ShowReply,
+        now: Instant,
+        wall: DateTime<Utc>,
+    ) {
+        if tokio::time::Instant::now() >= deadline {
+            let _ = reply.result.send(Err(ShowError::Unavailable));
+            return;
+        }
+        if reply.accepted.send(()).is_err() {
+            return;
+        }
+        let result = match self.engine.validate_show(&role, now) {
+            Ok(result) => result,
+            Err(error) => {
+                let _ = reply.result.send(Err(error));
+                return;
+            }
+        };
+        let decision = if result == ShowOutcome::Taken {
+            let event = Event::Command(Command::Show(role.clone()));
+            let mut ui_events = vec![];
+            self.trace_event(&event, wall);
+            self.apply_events([event], now, wall, &mut ui_events);
+            let id = self
+                .engine
+                .decisions
+                .iter()
+                .find(|decision| decision.reason == "api_show")
+                .expect("admitted show records its takeover")
+                .id;
+            self.publish_snapshot(now, wall, ui_events).await;
+            Some(id)
+        } else {
+            None
+        };
+        let _ = reply.result.send(Ok(ShowResult {
+            role,
+            result,
+            decision,
+        }));
+    }
+
     async fn handle_config_save(
         &mut self,
         text: String,
@@ -673,7 +738,7 @@ impl Runtime {
 
     fn apply_events(
         &mut self,
-        events: Vec<Event>,
+        events: impl IntoIterator<Item = Event>,
         now: Instant,
         wall: DateTime<Utc>,
         ui_events: &mut Vec<UiEvent>,
@@ -1059,6 +1124,7 @@ fn trace_ha_attrs(
 
 fn validate_command(command: &Command, engine: &Engine, now: Instant) -> Result<(), CommandError> {
     let error = match command {
+        Command::Show(_) => Some("use the machine show API"),
         Command::Resync if !engine.bridge_online => Some("bridge is offline"),
         Command::Resync if engine.resync_running(now) => Some("a resync is already running"),
         Command::Identify(la) if *la >= 15 => Some("identify address must be 0–14"),

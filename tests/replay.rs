@@ -8209,6 +8209,10 @@ fn newer_receiver_cycle_ordinary_after_fresh_confirmed_off() {
 }
 
 fn console_start_engine(policy: choregos::config::StartWake) -> (Engine, Instant) {
+    console_engine(policy, false)
+}
+
+fn console_engine(policy: choregos::config::StartWake, online: bool) -> (Engine, Instant) {
     let now = Instant::now();
     let mut config = Config::parse(include_str!("../choregos.example.toml")).unwrap();
     config.mode = Mode::Active;
@@ -8233,6 +8237,9 @@ fn console_start_engine(policy: choregos::config::StartWake) -> (Engine, Instant
         .on
         .retain(|event| *event != choregos::config::PowerEvent::PowerOn);
     let mut engine = Engine::new(config, now, vec![], 1);
+    if online {
+        verdict_event(&mut engine, now, 0, Event::BridgeOnline);
+    }
     verdict_event(&mut engine, now, 3000, Event::Tick);
     identify_atv(&mut engine, now + Duration::from_secs(3));
     frame(&mut engine, now + Duration::from_secs(3), 8, 15, "84240004");
@@ -11118,4 +11125,494 @@ fn unbound_probe_backstop_matches_disabled_until_rebound_without_stale_on_replay
     for mode in [Mode::Active, Mode::Shadow] {
         assert_unbound_probe_backstop_matches_disabled(mode);
     }
+}
+
+fn show_console(engine: &mut Engine, start: Instant, ms: u64) -> Vec<Action> {
+    verdict_event(
+        engine,
+        start,
+        ms,
+        Event::Command(Command::Show("console_b".into())),
+    )
+}
+
+#[test]
+fn show_wakes_the_room_and_settles_like_manual_takeover() {
+    use choregos::{config::StartWake, state::ConsoleState::Awake};
+
+    let (mut shown, start) = console_engine(StartWake::Off, true);
+    let (mut manual, manual_start) = console_engine(StartWake::Off, true);
+    console_sample(&mut shown, start, 6000, Awake);
+    console_sample(&mut manual, manual_start, 6000, Awake);
+
+    let actions = show_console(&mut shown, start, 6001);
+    let expected = verdict_event(
+        &mut manual,
+        manual_start,
+        6001,
+        Event::Command(Command::Takeover("console_b".into())),
+    );
+    assert_eq!(actions, expected);
+    assert_eq!(
+        actions,
+        [
+            Action::WakeTv,
+            Action::ha("media_player", "turn_on", &shown.config.receiver.entity),
+        ]
+    );
+    let [decision] = &shown.decisions[..] else {
+        panic!("expected exactly one takeover decision");
+    };
+    assert_eq!(decision.reason, "api_show");
+    assert_eq!(decision.from, Some(RolePower::Off));
+    assert_eq!(decision.to, Some(RolePower::On));
+    assert_eq!(
+        decision.trigger,
+        Trigger::Command {
+            command: Command::Show("console_b".into())
+        }
+    );
+    assert_eq!(decision.expectations, manual.decisions[0].expectations);
+    assert_eq!(decision.verdict, manual.decisions[0].verdict);
+    assert_eq!(shown.intent.active_role.as_deref(), Some("console_b"));
+    let parent = decision.id;
+    let settle = 6001 + shown.config.timing.takeover_settle_ms;
+    assert_show_inert(&mut shown, start, settle - 1, "console_b");
+    let actions = verdict_event(&mut shown, start, settle, Event::Tick);
+    assert_eq!(
+        actions,
+        verdict_event(&mut manual, manual_start, settle, Event::Tick)
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|action| service(action, "select_source"))
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, Action::CecSend { .. }))
+    );
+    let decision = shown.decisions.last().unwrap();
+    let expected = manual.decisions.last().unwrap();
+    assert_eq!(decision.reason, "takeover_settled");
+    assert_eq!(decision.parent, Some(parent));
+    assert_eq!(decision.expectations, expected.expectations);
+    assert_eq!(decision.verdict, expected.verdict);
+    assert!(show_console(&mut shown, start, settle + 1).is_empty());
+    assert!(
+        shown.decisions.is_empty(),
+        "already active does not take over again"
+    );
+}
+
+#[test]
+fn show_takes_over_another_role_with_its_policy_and_can_transition_on_to_on() {
+    use choregos::{config::StartWake, state::ConsoleState::Awake};
+
+    for already_on in [false, true] {
+        let (mut engine, start) = console_engine(StartWake::Off, true);
+        if already_on {
+            std::sync::Arc::make_mut(&mut engine.config).device[2].takeover = Takeover::None;
+            console_frame(&mut engine, start, 6000, 8, 0, "0D");
+        }
+        console_frame(&mut engine, start, 10000, 4, 0, "04");
+        console_sample(&mut engine, start, 12000, Awake);
+        let actions = show_console(&mut engine, start, 13000);
+        let cec: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::CecSend { to, data } => Some((*to, data.as_slice())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cec, [(4, &[0x41, 0x25][..]), (4, &[0x36]), (4, &[0x8f])]);
+        let [displaced, shown] = &engine.decisions[..] else {
+            panic!("expected displaced-role and show decisions");
+        };
+        assert_eq!(displaced.role.as_deref(), Some("streamer"));
+        assert_eq!(displaced.reason, "taken_over");
+        assert_eq!(engine.roles["streamer"].power, RolePower::Off);
+        assert_eq!(shown.reason, "api_show");
+        assert_eq!(
+            shown.from,
+            Some(if already_on {
+                RolePower::On
+            } else {
+                RolePower::Off
+            })
+        );
+        assert_eq!(shown.to, Some(RolePower::On));
+        assert_eq!(engine.intent.active_role.as_deref(), Some("console_b"));
+    }
+}
+
+fn assert_show_inert(engine: &mut Engine, start: Instant, ms: u64, role: &str) {
+    let room = engine.intent.clone();
+    let deadline = engine.next_deadline();
+    let next = engine.next_decision_id;
+    let powers: Vec<_> = engine.roles.values().map(|state| state.power).collect();
+    let actions = verdict_event(
+        engine,
+        start,
+        ms,
+        Event::Command(Command::Show(role.into())),
+    );
+    assert!(actions.is_empty());
+    assert!(engine.decisions.is_empty());
+    assert!(engine.verdicts.is_empty());
+    assert_eq!(engine.next_decision_id, next);
+    assert_eq!(engine.intent, room);
+    assert_eq!(engine.next_deadline(), deadline);
+    assert!(engine.roles.values().map(|state| state.power).eq(powers));
+}
+
+#[test]
+fn hand_fed_show_refusals_do_not_advance_the_engine() {
+    use choregos::{
+        config::StartWake,
+        state::ConsoleState::{Awake, Standby, Unreachable},
+    };
+
+    let (mut engine, start) = console_engine(StartWake::Off, true);
+    assert_show_inert(&mut engine, start, 6000, "missing");
+    assert_show_inert(&mut engine, start, 6000, "streamer");
+    assert_show_inert(&mut engine, start, 6000, "console_b"); // no sample
+    for sample in [Standby, Unreachable] {
+        console_sample(&mut engine, start, 6000, sample);
+        assert_show_inert(&mut engine, start, 6000, "console_b");
+    }
+    console_sample(&mut engine, start, 6000, Awake);
+    assert_show_inert(&mut engine, start, 16001, "console_b"); // stale
+    verdict_event(&mut engine, start, 16002, Event::BridgeOffline);
+    console_sample(&mut engine, start, 16003, Awake);
+    assert_show_inert(&mut engine, start, 16003, "console_b");
+
+    verdict_event(&mut engine, start, 16004, Event::BridgeOnline);
+    assert_show_inert(&mut engine, start, 19004, "console_b"); // even at warm-up boundary
+    verdict_event(&mut engine, start, 19004, Event::Tick);
+    assert_show_inert(&mut engine, start, 21003, "console_b"); // still resyncing
+
+    verdict_event(
+        &mut engine,
+        start,
+        21004,
+        Event::Command(Command::SetMode(Mode::Shadow)),
+    );
+    assert_show_inert(&mut engine, start, 21004, "console_b");
+    verdict_event(
+        &mut engine,
+        start,
+        21005,
+        Event::Command(Command::SetMode(Mode::Active)),
+    );
+    verdict_event(
+        &mut engine,
+        start,
+        21006,
+        Event::Command(Command::Forget(8)),
+    );
+    assert_show_inert(&mut engine, start, 21006, "console_b"); // unbound
+    console_frame(&mut engine, start, 21007, 8, 15, "84240004");
+    console_frame(&mut engine, start, 21008, 8, 15, "87080046");
+    console_frame(&mut engine, start, 21009, 9, 15, "84250004");
+    console_frame(&mut engine, start, 21010, 9, 15, "87080046");
+    assert!(engine.identity.blocked.contains("console_b"));
+    assert_show_inert(&mut engine, start, 21010, "console_b");
+}
+
+#[test]
+fn show_outranks_start_ordering_for_open_confirmed_and_rejected_episodes() {
+    use choregos::{
+        config::StartWake,
+        state::ConsoleState::{Awake, Standby, Unreachable},
+    };
+
+    for (episode, policy) in [
+        ("open", StartWake::Act),
+        ("confirmed", StartWake::Off),
+        ("rejected", StartWake::Would),
+    ] {
+        let (mut engine, start) = console_engine(policy, true);
+        console_sample(&mut engine, start, 6000, Standby);
+        if episode == "rejected" {
+            console_frame(&mut engine, start, 20000, 4, 0, "04");
+        }
+        console_sample(&mut engine, start, 60000, Unreachable);
+        console_sample(&mut engine, start, 61000, Unreachable);
+
+        if episode == "confirmed" {
+            console_frame(&mut engine, start, 62000, 8, 0, "0D");
+            assert_eq!(engine.intent.active_role.as_deref(), Some("console_b"));
+        }
+        if episode != "rejected" {
+            console_frame(&mut engine, start, 65000, 4, 0, "04");
+        } else {
+            console_frame(&mut engine, start, 65000, 8, 0, "0D");
+            assert!(
+                engine
+                    .decisions
+                    .iter()
+                    .any(|row| row.reason == "late_announcement" && row.would)
+            );
+            // Would records a rejection but lets the CEC takeover happen. With
+            // streamer selected again, show must clear even that old rejection.
+            console_frame(&mut engine, start, 66000, 4, 0, "04");
+        }
+        assert_eq!(engine.intent.active_role.as_deref(), Some("streamer"));
+        let actions = console_sample(&mut engine, start, 67500, Awake);
+        assert!(!actions.iter().any(|action| matches!(action, Action::TvOff)));
+        show_console(&mut engine, start, 68000);
+        assert_eq!(engine.decisions.last().unwrap().reason, "api_show");
+        for (ms, to, data) in [(68001, 0, "0D"), (68002, 15, "822400")] {
+            let actions = console_frame(&mut engine, start, ms, 8, to, data);
+            assert!(actions.is_empty(), "{episode}: {actions:?}");
+            assert!(
+                engine.decisions.is_empty(),
+                "{episode}: late On was not a repeat"
+            );
+        }
+        verdict_event(&mut engine, start, 90000, Event::Tick);
+        assert_eq!(engine.roles["console_b"].power, RolePower::On, "{episode}");
+        assert_eq!(engine.intent.active_role.as_deref(), Some("console_b"));
+    }
+}
+
+#[test]
+fn console_can_announce_again_after_show_and_an_off_transition_inside_boot_window() {
+    use choregos::{
+        config::StartWake,
+        state::ConsoleState::{Awake, Standby, Unreachable},
+    };
+
+    for policy in [StartWake::Off, StartWake::Would, StartWake::Act] {
+        for off in ["displaced", "inactive source", "all off", "manual standby"] {
+            for (announce_to, announce_data, expected) in
+                [(0, "0D", "TextViewOn"), (15, "822400", "ActiveSource")]
+            {
+                let (mut engine, start) = console_engine(policy, true);
+                console_sample(&mut engine, start, 6000, Standby);
+                console_sample(&mut engine, start, 60000, Unreachable);
+                console_sample(&mut engine, start, 61000, Unreachable);
+                let early_parent = engine
+                    .decisions
+                    .iter()
+                    .find(|row| row.reason == "console_start" && row.would)
+                    .map(|row| row.id);
+                console_sample(&mut engine, start, 62000, Awake);
+                show_console(&mut engine, start, 63000);
+                let decision = engine.decisions.last().unwrap();
+                assert_eq!(decision.reason, "api_show");
+                if policy == StartWake::Would {
+                    assert!(early_parent.is_some());
+                    assert_eq!(decision.parent, early_parent);
+                }
+
+                match off {
+                    "displaced" => console_frame(&mut engine, start, 68000, 4, 0, "04"),
+                    "inactive source" => console_frame(&mut engine, start, 68000, 8, 0, "9D2400"),
+                    "all off" => {
+                        verdict_event(&mut engine, start, 68000, Event::Command(Command::AllOff))
+                    }
+                    "manual standby" => verdict_event(
+                        &mut engine,
+                        start,
+                        68000,
+                        Event::Command(Command::Standby("console_b".into())),
+                    ),
+                    _ => unreachable!(),
+                };
+                assert_eq!(engine.roles["console_b"].power, RolePower::Off, "{off}");
+
+                console_frame(&mut engine, start, 73000, 8, announce_to, announce_data);
+                assert_eq!(
+                    engine.roles["console_b"].power,
+                    RolePower::On,
+                    "{policy:?}, {off}, {announce_data}"
+                );
+                assert_eq!(engine.intent.active_role.as_deref(), Some("console_b"));
+                assert_eq!(engine.decisions.last().unwrap().reason, expected);
+                assert!(
+                    engine
+                        .decisions
+                        .iter()
+                        .all(|row| row.reason != "late_announcement")
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn show_is_already_after_manual_takeover_in_a_would_episode() {
+    use choregos::{
+        config::StartWake,
+        state::ConsoleState::{Awake, Standby, Unreachable},
+    };
+
+    let (mut engine, start) = console_engine(StartWake::Would, true);
+    console_sample(&mut engine, start, 6000, Standby);
+    console_sample(&mut engine, start, 60000, Unreachable);
+    console_sample(&mut engine, start, 61000, Unreachable);
+    let would = engine.decisions.last().unwrap();
+    assert_eq!(would.reason, "console_start");
+    assert!(would.would);
+    assert_eq!(engine.roles["console_b"].power, RolePower::Off);
+
+    verdict_event(
+        &mut engine,
+        start,
+        62500,
+        Event::Command(Command::Takeover("console_b".into())),
+    );
+    verdict_event(&mut engine, start, 66000, Event::Tick);
+    console_sample(&mut engine, start, 66500, Awake);
+    assert_eq!(engine.roles["console_b"].power, RolePower::On);
+    assert_eq!(engine.intent.active_role.as_deref(), Some("console_b"));
+    assert_show_inert(&mut engine, start, 67000, "console_b");
+}
+
+#[test]
+fn show_takes_an_unconfirmed_early_wake_and_keeps_its_pending_preset() {
+    use choregos::{
+        config::StartWake,
+        state::ConsoleState::{Awake, Standby, Unreachable},
+    };
+
+    let applies_preset = |actions: &[Action]| {
+        actions.iter().any(|action| {
+            matches!(action, Action::HaCall { domain, service, .. } if domain == "script" && service == "turn_on")
+        })
+    };
+    for already_settled in [false, true] {
+        let (mut engine, start) = console_engine(StartWake::Act, true);
+        console_sample(&mut engine, start, 6000, Standby);
+        console_sample(&mut engine, start, 60000, Unreachable);
+        console_sample(&mut engine, start, 61000, Unreachable);
+        assert_eq!(engine.decisions.last().unwrap().reason, "console_start");
+        assert_eq!(engine.intent.active_role.as_deref(), Some("console_b"));
+        for entity in [
+            engine.config.tv.entity.clone(),
+            engine.config.receiver.entity.clone(),
+        ] {
+            verdict_ha(&mut engine, start, 62000, entity, "on");
+        }
+        console_sample(&mut engine, start, 62050, Awake);
+
+        let settle_ms = engine.config.timing.takeover_settle_ms;
+        let show_at = if already_settled {
+            let early_settle = 61000 + settle_ms;
+            let actions = verdict_event(&mut engine, start, early_settle, Event::Tick);
+            assert!(applies_preset(&actions), "the early settle ran the preset");
+            early_settle + 100
+        } else {
+            62100
+        };
+        let actions = show_console(&mut engine, start, show_at);
+        assert!(actions.is_empty(), "the TV and receiver are already on");
+        let [decision] = &engine.decisions[..] else {
+            panic!("an unconfirmed early wake must be taken, not already");
+        };
+        assert_eq!(decision.reason, "api_show");
+        assert_eq!(
+            (decision.from, decision.to),
+            (Some(RolePower::On), Some(RolePower::On))
+        );
+        let parent = decision.id;
+        let actions = verdict_event(&mut engine, start, show_at + settle_ms, Event::Tick);
+        assert!(
+            actions
+                .iter()
+                .any(|action| service(action, "select_source"))
+        );
+        assert_eq!(
+            applies_preset(&actions),
+            !already_settled,
+            "only a pending preset carries over"
+        );
+        assert_eq!(engine.decisions.last().unwrap().parent, Some(parent));
+
+        for ms in [90000, 93000] {
+            let actions = verdict_event(&mut engine, start, ms, Event::Tick);
+            assert_room_stays_on(&engine, &actions);
+        }
+    }
+}
+
+#[test]
+fn show_stays_on_for_thirty_minutes_then_releases_on_trusted_probe_standby() {
+    use choregos::{
+        config::StartWake,
+        state::ConsoleState::{Awake, Standby, Unreachable},
+    };
+
+    let (mut engine, start) = console_engine(StartWake::Act, true);
+    let Some(choregos::config::ProbeConfig::Ps5 { standby_off_s, .. }) =
+        &mut std::sync::Arc::make_mut(&mut engine.config).device[2].probe
+    else {
+        panic!("console fixture needs a probe");
+    };
+    *standby_off_s = 60;
+    // Open an early-wake episode, then displace it without a configured On frame.
+    console_sample(&mut engine, start, 6000, Standby);
+    console_sample(&mut engine, start, 60000, Unreachable);
+    console_sample(&mut engine, start, 61000, Unreachable);
+    console_frame(&mut engine, start, 62000, 4, 0, "04");
+    console_sample(&mut engine, start, 64000, Awake);
+    show_console(&mut engine, start, 65000);
+    assert_eq!(engine.decisions.last().unwrap().reason, "api_show");
+
+    for ms in (66000..=1865000).step_by(1000) {
+        while let Some(due) = engine
+            .next_deadline()
+            .filter(|due| *due <= start + Duration::from_millis(ms))
+        {
+            let due_ms = due.duration_since(start).as_millis() as u64;
+            let actions = verdict_event(&mut engine, start, due_ms, Event::Tick);
+            assert_room_stays_on(&engine, &actions);
+        }
+        let actions = console_sample(&mut engine, start, ms, Awake);
+        assert_room_stays_on(&engine, &actions);
+    }
+
+    console_sample(&mut engine, start, 1866000, Standby);
+    console_sample(&mut engine, start, 1895000, Unreachable);
+    console_sample(&mut engine, start, 1896000, Standby);
+    let actions = console_sample(&mut engine, start, 1955999, Standby);
+    assert_room_stays_on(&engine, &actions);
+    assert!(console_sample(&mut engine, start, 1956000, Standby).is_empty());
+    assert_eq!(engine.decisions.last().unwrap().reason, "probe_standby");
+    assert_eq!(engine.roles["console_b"].power, RolePower::Off);
+    let off = engine.off_deadline().unwrap();
+    assert_eq!(
+        off,
+        start
+            + Duration::from_millis(1956000)
+            + Duration::from_secs(engine.config.timing.off_delay_s)
+    );
+    let actions = verdict_event(
+        &mut engine,
+        start,
+        off.duration_since(start).as_millis() as u64,
+        Event::Tick,
+    );
+    assert!(actions.contains(&Action::TvOff));
+    assert!(actions.iter().any(|action| service(action, "turn_off")));
+    assert_eq!(engine.decisions.last().unwrap().reason, "off_timer_expired");
+}
+
+fn assert_room_stays_on(engine: &Engine, actions: &[Action]) {
+    assert_eq!(engine.roles["console_b"].power, RolePower::On);
+    assert_eq!(engine.intent.active_role.as_deref(), Some("console_b"));
+    assert!(
+        engine
+            .decisions
+            .iter()
+            .all(|row| row.to != Some(RolePower::Off))
+    );
+    assert!(!actions.iter().any(|action| {
+        matches!(action, Action::TvOff)
+            || matches!(action, Action::CecSend { to: 8, data } if data == &[0x36])
+            || service(action, "turn_off")
+    }));
 }

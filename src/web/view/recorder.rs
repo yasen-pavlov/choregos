@@ -498,6 +498,7 @@ fn command_text(command: &Command) -> String {
         Command::Forget(la) => format!("forget {la}"),
         Command::SendRaw { to, data } => format!("send_raw {to} {}", hex_bytes(data)),
         Command::Takeover(role) => format!("takeover {role}"),
+        Command::Show(role) => format!("show {role}"),
         Command::Standby(role) => format!("standby {role}"),
     }
 }
@@ -679,8 +680,13 @@ fn command_headline(decision: &DecisionView, snapshot: &Snapshot) -> String {
         Command::Forget(la) => format!("LA {la} forgotten"),
         Command::SendRaw { to, data } => format!("Raw frame {} sent to LA {to}", hex_bytes(data)),
         Command::Takeover(role) => format!("{} take-over requested", role_name(snapshot, role)),
+        Command::Show(role) => show_headline(&role_name(snapshot, role)),
         Command::Standby(role) => format!("{} standby requested", role_name(snapshot, role)),
     }
+}
+
+fn show_headline(who: &str) -> String {
+    format!("{who} requested over the machine API")
 }
 
 /// The detail page's title sentence: what happened, then the outcome when it is not the
@@ -694,10 +700,16 @@ pub(crate) fn headline(decision: &DecisionView, snapshot: &Snapshot) -> String {
     let reason = decision.reason.as_str();
     let main = match (group, reason) {
         (_, "console_start") => format!("{who} started, seen by its probe"),
-        (ReasonGroup::Wake, _) => match displaced(decision, snapshot) {
-            others if others.is_empty() => format!("{who} woke"),
-            others => format!("{who} woke; {} taken over", others.join(", ")),
-        },
+        (ReasonGroup::Wake, _) => {
+            let came_on = match reason {
+                "api_show" => show_headline(&who),
+                _ => format!("{who} woke"),
+            };
+            match displaced(decision, snapshot) {
+                others if others.is_empty() => came_on,
+                others => format!("{came_on}; {} taken over", others.join(", ")),
+            }
+        }
         (ReasonGroup::Standby, "taken_over") => format!("{who} taken over"),
         (ReasonGroup::Standby, "all_off") => format!("{who} off with all off"),
         (ReasonGroup::Standby, "presence_timeout") => {
@@ -1443,6 +1455,36 @@ mod tests {
             "All off requested — room off"
         );
         let resync = command(Command::Resync, "command_resync");
+        // A show over the machine API does not read like a take-over pressed in the UI.
+        let show = |reason: &str, command: Command, expectations| DecisionView {
+            reason: reason.to_owned(),
+            trigger: Trigger::Command { command },
+            ..row(8, Some("console"), expectations)
+        };
+        let displacing = || vec![expect("role:streamer", "standby", met(900))];
+        let api = |expectations| {
+            show(
+                "api_show",
+                Command::Show("console".to_owned()),
+                expectations,
+            )
+        };
+        assert_eq!(
+            headline(&api(vec![])),
+            "Console requested over the machine API — room on"
+        );
+        assert_eq!(
+            headline(&api(displacing())),
+            "Console requested over the machine API; Streamer taken over — room on"
+        );
+        assert_eq!(
+            headline(&show(
+                "manual_takeover",
+                Command::Takeover("console".to_owned()),
+                displacing(),
+            )),
+            "Console woke; Streamer taken over — room on"
+        );
         assert_eq!(headline(&resync), "Bridge resync requested");
         assert_eq!(trigger_compact(&resync.trigger), "command resync");
         // An identity row that lost its detail still reads as what it is, never as unknown.
@@ -1522,6 +1564,10 @@ mod tests {
             command: Command::Takeover("streamer".to_owned()),
         };
         assert_eq!(trigger_compact(&command), "command takeover streamer");
+        let show = Trigger::Command {
+            command: Command::Show("streamer".to_owned()),
+        };
+        assert_eq!(trigger_compact(&show), "command show streamer");
         assert_eq!(
             trigger_view(&command, &snapshot).text,
             r#"{"kind":"takeover","data":"streamer"}"#

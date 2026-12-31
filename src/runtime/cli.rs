@@ -1681,6 +1681,91 @@ mod extraction_tests {
     }
 
     #[test]
+    fn replay_show_recreates_takeover_only_with_fresh_awake_evidence() {
+        use crate::{
+            cec::Frame,
+            state::{ConsoleState, Mode},
+        };
+
+        let mut config = Config::parse(include_str!("../../choregos.example.toml")).unwrap();
+        config.mode = Mode::Active;
+        config.device[2].probe = Some(crate::config::ProbeConfig::Ps5 {
+            host: "console.example".into(),
+            port: 9302,
+            idle_poll_s: 2,
+            start_wake: crate::config::StartWake::Off,
+            boot_s: 30,
+            rest_s: 30,
+            standby_off_s: 60,
+        });
+        let bridge = config.bridge.name().to_owned();
+        let show = json!({"kind":"show","data":"console_b"});
+        for (reading, sent_at, expected) in [
+            (ConsoleState::Awake, 6, true),
+            (ConsoleState::Awake, -5, false),
+            (ConsoleState::Standby, 6, false),
+        ] {
+            let entries = [
+                (
+                    0,
+                    TraceEntry::Lwt {
+                        bridge: bridge.clone(),
+                        online: true,
+                    },
+                ),
+                (
+                    1,
+                    TraceEntry::Received {
+                        bridge: bridge.clone(),
+                        frame: Frame::from_hex(8, 15, "84240004").unwrap(),
+                    },
+                ),
+                (
+                    2,
+                    TraceEntry::Received {
+                        bridge: bridge.clone(),
+                        frame: Frame::from_hex(8, 15, "87080046").unwrap(),
+                    },
+                ),
+                (
+                    6,
+                    TraceEntry::ConsolePower {
+                        role: "console_b".into(),
+                        state: reading,
+                        at: timestamp(sent_at),
+                    },
+                ),
+            ];
+            let mut text = entries
+                .iter()
+                .map(|(second, entry)| trace::line(timestamp(*second), entry))
+                .collect::<String>();
+            text.push_str(&row(6, "choregos/command", show.clone()));
+            text.push_str(&row(9, "choregos/command", show.clone()));
+            let mut output = vec![];
+            replay(config.clone(), &text, &mut output).unwrap();
+            let rows: Vec<Value> = String::from_utf8(output)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let taken: Vec<_> = rows
+                .iter()
+                .filter(|row| row["reason"] == "api_show")
+                .collect();
+            assert_eq!(taken.len(), usize::from(expected));
+            if let Some(decision) = taken.first() {
+                assert_eq!(decision["trigger"]["command"], show);
+                assert!(rows.iter().any(|row| {
+                    row["reason"] == "takeover_settled" && row["parent"] == decision["id"]
+                }));
+            } else {
+                assert!(rows.iter().all(|row| row["reason"] != "takeover_settled"));
+            }
+        }
+    }
+
+    #[test]
     fn direct_tv_state_survives_extraction_and_replay_with_its_observed_time() {
         use crate::state::DirectPower;
         let directory = tempfile::tempdir().unwrap();

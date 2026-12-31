@@ -213,9 +213,12 @@ accepted **only through environment variables**, never as TOML keys:
 
 A machine client can read the room with `GET /api/v1/state` and use
 `POST /api/v1/press` to send a named key to the active source with a frame-by-frame
-result. Pass the token in the `Authorization: Bearer …` header; browser login
-does not grant machine access. Presses require the `aether` bridge, active mode
-and a verified source address. See [the machine API contract](DESIGN.md#10-machine-api).
+result. Use `POST /api/v1/show` to put an already-awake, probed role on the TV
+without waiting for a CEC announcement. It does not wake the selected device.
+Pass the token in the `Authorization: Bearer …` header; browser login does not
+grant machine access. Both commands require active mode and a verified role
+address. Presses also require the `aether` bridge. See
+[the machine API contract](DESIGN.md#10-machine-api).
 
 With the token in `CHOREGOS_API_TOKEN`, pass the header on standard input so
 the token is not in the `curl` arguments:
@@ -228,6 +231,10 @@ printf 'Authorization: Bearer %s\n' "$CHOREGOS_API_TOKEN" |
 printf 'Authorization: Bearer %s\n' "$CHOREGOS_API_TOKEN" |
   curl --fail-with-body --header @- --header 'Content-Type: application/json' \
     --data '{"key":"down","role":"streamer"}' "$api/press"
+
+printf 'Authorization: Bearer %s\n' "$CHOREGOS_API_TOKEN" |
+  curl --fail-with-body --header @- --header 'Content-Type: application/json' \
+    --data '{"role":"console_b"}' "$api/show"
 ```
 
 | Section | Settings |
