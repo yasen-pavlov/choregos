@@ -2,12 +2,30 @@
 
 Deviations from DESIGN.md agreed in review. Newest first.
 
+## 2026-12-31 — Wait for observed TV power before sending Set Stream Path
+
+- In two live shows the console entered display setup after answering a
+  broadcast sent while the TV was still starting. An earlier broadcast
+  sent after the TV was on was answered without opening setup. The console
+  may have identified only the receiver as its display; that is not proven.
+- Keep source selection and the preset at their usual settle time, but send
+  Set Stream Path only while the TV power expectation's observation source
+  reports on. A direct reading must come from a query sent after the show.
+  The On run must start after the last room-off. For direct observation, wait
+  for at least five seconds between On answers as received; a slow first
+  response or an On response followed by Unreachable is not stable evidence.
+  HA uses its state change time, clamped to receipt for the stability wait if
+  its clock is ahead. The TV can keep reporting On briefly after room-off.
+  Remember address reports while waiting. The claim lasts 60 seconds rather
+  than the console's boot window and still allows at most three broadcasts.
+
 ## 2026-12-31 — Send Set Stream Path for an accepted show
 
 - A network-woken console did not announce on its own. With its receiver
   input selected, it answered Set Stream Path (`86`) with Active Source (`82`)
   in 120 ms; putting it into rest then produced Inactive Source (`9D`).
-- Append `86` to the show's settle actions after the input and preset. The
+- The original rule appended `86` to the show's settle actions after the input
+  and preset. The TV gate above supersedes that timing. The
   first broadcast may reach the bus before the receiver has changed input,
   so a matching address report can re-arm it after 1.5 quiet seconds.
   This lets a retry through a two-second registration cycle. Stop when the

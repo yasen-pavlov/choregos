@@ -11142,14 +11142,17 @@ fn show_wakes_the_room_and_settles_like_manual_takeover() {
 
     let (mut shown, start) = console_engine(StartWake::Off, true);
     let (mut manual, manual_start) = console_engine(StartWake::Off, true);
-    console_sample(&mut shown, start, 6000, Awake);
-    console_sample(&mut manual, manual_start, 6000, Awake);
+    for (engine, start) in [(&mut shown, start), (&mut manual, manual_start)] {
+        configure_stream_path_direct_tv(std::sync::Arc::make_mut(&mut engine.config));
+        tv_sample(engine, start, 4000, 4000, DirectPower::On);
+        console_sample(engine, start, 10000, Awake);
+    }
 
-    let actions = show_console(&mut shown, start, 6001);
+    let actions = show_console(&mut shown, start, 10001);
     let expected = verdict_event(
         &mut manual,
         manual_start,
-        6001,
+        10001,
         Event::Command(Command::Takeover("console_b".into())),
     );
     assert_eq!(actions, expected);
@@ -11176,7 +11179,21 @@ fn show_wakes_the_room_and_settles_like_manual_takeover() {
     assert_eq!(decision.verdict, manual.decisions[0].verdict);
     assert_eq!(shown.intent.active_role.as_deref(), Some("console_b"));
     let parent = decision.id;
-    let settle = 6001 + shown.config.timing.takeover_settle_ms;
+    let settle = 10001 + shown.config.timing.takeover_settle_ms;
+    tv_sample(
+        &mut shown,
+        start,
+        settle - 1,
+        settle as i64 - 1,
+        DirectPower::On,
+    );
+    tv_sample(
+        &mut manual,
+        manual_start,
+        settle - 1,
+        settle as i64 - 1,
+        DirectPower::On,
+    );
     assert_show_inert(&mut shown, start, settle - 1, "console_b");
     let actions = verdict_event(&mut shown, start, settle, Event::Tick);
     let mut expected = verdict_event(&mut manual, manual_start, settle, Event::Tick);
@@ -11616,20 +11633,82 @@ fn assert_no_stream_path(engine: &Engine, actions: &[Action]) {
     );
 }
 
+fn configure_stream_path_direct_tv(config: &mut Config) {
+    config.tv.off = choregos::config::TvOffConfig::Webos {
+        host: "tv.example".into(),
+        port: 3001,
+        key_env: "CHOREGOS_TV_KEY".into(),
+    };
+}
+
 fn stream_path_fixture(configure: impl FnOnce(&mut Config)) -> (Engine, Instant, u64) {
-    use choregos::{config::StartWake, state::ConsoleState::Awake};
+    let (mut engine, start, parent) = stream_path_fixture_with_tv(configure, true);
+    assert!(stream_path_tv_power(&mut engine, start, 1, DirectPower::On).is_empty());
+    (engine, start, parent)
+}
+
+fn stream_path_fixture_with_tv(
+    configure: impl FnOnce(&mut Config),
+    tv_was_on: bool,
+) -> (Engine, Instant, u64) {
+    use choregos::config::StartWake;
 
     let (mut engine, start) = console_engine(StartWake::Off, true);
-    configure(std::sync::Arc::make_mut(&mut engine.config));
-    console_sample(&mut engine, start, STREAM_PATH_SHOW_MS - 1, Awake);
-    let actions = show_console(&mut engine, start, STREAM_PATH_SHOW_MS);
-    assert_no_stream_path(&engine, &actions);
+    let config = std::sync::Arc::make_mut(&mut engine.config);
+    configure_stream_path_direct_tv(config);
+    configure(config);
+    if tv_was_on {
+        tv_sample(&mut engine, start, 4000, 4000, DirectPower::On);
+    }
+    let parent = take_stream_path_show(&mut engine, start);
+    (engine, start, parent)
+}
+
+fn take_stream_path_show(engine: &mut Engine, start: Instant) -> u64 {
+    console_sample(
+        engine,
+        start,
+        STREAM_PATH_SHOW_MS - 1,
+        choregos::state::ConsoleState::Awake,
+    );
+    let actions = show_console(engine, start, STREAM_PATH_SHOW_MS);
+    assert_no_stream_path(engine, &actions);
     let [decision] = &engine.decisions[..] else {
         panic!("expected exactly one initial decision");
     };
     assert_eq!(decision.reason, "api_show");
-    let parent = decision.id;
-    (engine, start, parent)
+    decision.id
+}
+
+fn stream_path_direct_tv_fixture() -> (Engine, Instant, u64) {
+    stream_path_fixture_with_tv(|_| {}, false)
+}
+
+fn stream_path_tv_power(
+    engine: &mut Engine,
+    start: Instant,
+    offset: u64,
+    state: DirectPower,
+) -> Vec<Action> {
+    stream_path_tv_answer(engine, start, offset, offset, state)
+}
+
+fn stream_path_tv_answer(
+    engine: &mut Engine,
+    start: Instant,
+    arrival: u64,
+    query: u64,
+    state: DirectPower,
+) -> Vec<Action> {
+    verdict_event(
+        engine,
+        start,
+        STREAM_PATH_SHOW_MS + arrival,
+        Event::TvPower {
+            state,
+            at: wall() + chrono::Duration::milliseconds((STREAM_PATH_SHOW_MS + query) as i64),
+        },
+    )
 }
 
 fn stream_path_report(engine: &mut Engine, start: Instant, offset: u64) -> Vec<Action> {
@@ -11688,6 +11767,17 @@ fn assert_retry_deadline(engine: &mut Engine, start: Instant, offset: u64, paren
         Some(start + Duration::from_millis(STREAM_PATH_SHOW_MS + offset))
     );
     let actions = stream_path_tick(engine, start, offset);
+    assert_stream_path_row(engine, &actions, parent);
+}
+
+fn assert_send_on_tv_answer(engine: &mut Engine, start: Instant, offset: u64, parent: u64) {
+    // A direct-TV stability deadline must not invent a send without this answer.
+    drain_quiet_show_deadlines(engine, start, offset);
+    let actions = stream_path_tv_power(engine, start, offset, DirectPower::On);
+    assert_stream_path_row(engine, &actions, parent);
+}
+
+fn assert_stream_path_row(engine: &Engine, actions: &[Action], parent: u64) {
     assert_eq!(actions, [show_stream_path_action()]);
     let [decision] = &engine.decisions[..] else {
         panic!("expected exactly one stream-path retry");
@@ -11716,6 +11806,424 @@ fn assert_stream_path_settled(engine: &Engine, actions: &[Action], parent: u64) 
     assert_eq!(decision.actions.last(), Some(&show_stream_path_action()));
     let path = show_stream_path_action();
     assert_eq!(actions.iter().filter(|action| **action == path).count(), 1);
+}
+
+fn assert_settle_waits_for_tv(engine: &mut Engine, start: Instant, parent: u64) {
+    let actions = stream_path_tick(engine, start, 2000);
+    assert_no_stream_path(engine, &actions);
+    let [row] = &engine.decisions[..] else {
+        panic!("expected only the ordinary settle");
+    };
+    assert_eq!(row.reason, "takeover_settled");
+    assert_eq!(row.parent, Some(parent));
+    assert_eq!(row.actions, actions);
+    assert!(
+        actions
+            .iter()
+            .any(|action| service(action, "select_source"))
+    );
+}
+
+#[test]
+fn show_stream_path_waits_for_the_tv_in_both_measured_sequences() {
+    // At 1 s cadence the send is at T+22.2 s, and at 5 s cadence T+22.09 s.
+    for (first_report, second_report, first_on, cadence) in
+        [(3500, 8600, 17200, 1000), (3640, 8990, 17090, 5000)]
+    {
+        let (mut engine, start, parent) = stream_path_direct_tv_fixture();
+        assert!(stream_path_tv_power(&mut engine, start, 1000, DirectPower::Off).is_empty());
+        assert_settle_waits_for_tv(&mut engine, start, parent);
+        for report in [first_report, second_report] {
+            drain_quiet_show_deadlines(&mut engine, start, report - 1);
+            assert!(stream_path_report(&mut engine, start, report).is_empty());
+        }
+        drain_quiet_show_deadlines(&mut engine, start, first_on - 1);
+        let send_at = first_on + 5000;
+        for answer in (first_on..send_at).step_by(cadence) {
+            assert!(stream_path_tv_power(&mut engine, start, answer, DirectPower::On).is_empty());
+        }
+        assert_send_on_tv_answer(&mut engine, start, send_at, parent);
+        let answer = console_frame(
+            &mut engine,
+            start,
+            STREAM_PATH_SHOW_MS + send_at + 120,
+            8,
+            15,
+            "822400",
+        );
+        assert!(answer.is_empty());
+        assert!(engine.decisions.is_empty());
+        assert!(stream_path_report(&mut engine, start, send_at + 500).is_empty());
+        drain_quiet_show_deadlines(&mut engine, start, send_at + 2500);
+    }
+}
+
+#[test]
+fn stable_tv_waits_for_quiet_after_a_report_received_before_fresh_tv_evidence() {
+    let (mut engine, start, parent) = stream_path_fixture_with_tv(|_| {}, true);
+    assert_settle_waits_for_tv(&mut engine, start, parent);
+    drain_quiet_show_deadlines(&mut engine, start, 9500);
+    assert!(stream_path_report(&mut engine, start, 9500).is_empty());
+    assert!(stream_path_tv_power(&mut engine, start, 10000, DirectPower::On).is_empty());
+    assert!(engine.decisions.is_empty());
+    assert_retry_deadline(&mut engine, start, 11000, parent);
+}
+
+#[test]
+fn stream_path_waits_after_tv_power_loss_without_spending_sends() {
+    let (mut engine, start, parent) = stream_path_direct_tv_fixture();
+    assert_settle_waits_for_tv(&mut engine, start, parent);
+    drain_quiet_show_deadlines(&mut engine, start, 9500);
+    assert!(stream_path_report(&mut engine, start, 9500).is_empty());
+    assert!(stream_path_tv_power(&mut engine, start, 10000, DirectPower::On).is_empty());
+
+    assert!(stream_path_tv_power(&mut engine, start, 10500, DirectPower::Unreachable).is_empty());
+    let first_retry_at = start + Duration::from_millis(STREAM_PATH_SHOW_MS + 11000);
+    assert_eq!(engine.next_deadline(), Some(first_retry_at));
+    drain_quiet_show_deadlines(&mut engine, start, 16000);
+    assert!(stream_path_tv_power(&mut engine, start, 16500, DirectPower::On).is_empty());
+    assert_send_on_tv_answer(&mut engine, start, 21500, parent);
+
+    assert!(stream_path_report(&mut engine, start, 21900).is_empty());
+    assert!(stream_path_tv_power(&mut engine, start, 22500, DirectPower::Off).is_empty());
+    let second_retry_at = start + Duration::from_millis(STREAM_PATH_SHOW_MS + 23400);
+    assert_eq!(engine.next_deadline(), Some(second_retry_at));
+    drain_quiet_show_deadlines(&mut engine, start, 23400);
+    assert!(stream_path_tv_power(&mut engine, start, 24000, DirectPower::On).is_empty());
+    assert_send_on_tv_answer(&mut engine, start, 29000, parent);
+
+    assert!(stream_path_report(&mut engine, start, 29500).is_empty());
+    assert_retry_deadline(&mut engine, start, 31000, parent);
+    assert!(stream_path_report(&mut engine, start, 31500).is_empty());
+    drain_quiet_show_deadlines(&mut engine, start, 34000);
+}
+
+#[test]
+fn stream_path_keeps_the_minimum_send_gap_when_tv_observation_falls_back() {
+    let (mut engine, start, parent) = stream_path_fixture(|_| {});
+    let tv = engine.config.tv.entity.clone();
+    verdict_event(
+        &mut engine,
+        start,
+        STREAM_PATH_SHOW_MS + 1500,
+        Event::HaState {
+            entity: tv,
+            state: "on".into(),
+            attrs: BTreeMap::new(),
+            changed: Some(wall() + chrono::Duration::seconds(4)),
+            updated: None,
+        },
+    );
+    let actions = stream_path_tick(&mut engine, start, 2000);
+    assert_stream_path_settled(&engine, &actions, parent);
+    assert!(stream_path_tv_power(&mut engine, start, 2300, DirectPower::Off).is_empty());
+    let actions = verdict_event(
+        &mut engine,
+        start,
+        STREAM_PATH_SHOW_MS + 2500,
+        Event::TvDirectUnavailable,
+    );
+    assert!(actions.is_empty());
+    assert_retry_deadline(&mut engine, start, 3500, parent);
+}
+
+#[test]
+fn stream_path_waiting_for_tv_uses_sixty_seconds_and_has_no_send_deadline() {
+    for tv_on in [None, Some(54000), Some(59000), Some(61000)] {
+        let (mut engine, start, parent) = stream_path_direct_tv_fixture();
+        assert_settle_waits_for_tv(&mut engine, start, parent);
+        for report in [3300, 8990, 52000] {
+            drain_without_stream_path(&mut engine, start, report);
+            assert!(stream_path_report(&mut engine, start, report).is_empty());
+        }
+        drain_without_stream_path(&mut engine, start, 53999);
+        assert_eq!(
+            engine.next_deadline(),
+            None,
+            "no send or expiry timer while waiting"
+        );
+        match tv_on {
+            Some(54000) => {
+                assert!(
+                    stream_path_tv_power(&mut engine, start, 54000, DirectPower::On).is_empty()
+                );
+                assert_send_on_tv_answer(&mut engine, start, 59000, parent);
+            }
+            Some(late) => {
+                let actions = stream_path_tv_power(&mut engine, start, late, DirectPower::On);
+                assert!(actions.is_empty());
+                assert!(engine.decisions.is_empty());
+                assert_eq!(engine.next_deadline(), None);
+            }
+            None => {
+                assert!(stream_path_tick(&mut engine, start, 61000).is_empty());
+                assert!(engine.decisions.is_empty());
+                assert_eq!(engine.next_deadline(), None);
+            }
+        }
+        assert!(stream_path_report(&mut engine, start, 62000).is_empty());
+        drain_quiet_show_deadlines(&mut engine, start, 65000);
+    }
+}
+
+#[test]
+fn stream_path_uses_ha_only_when_it_is_the_tv_expectations_source() {
+    let (mut engine, start, parent) = stream_path_direct_tv_fixture();
+    assert_settle_waits_for_tv(&mut engine, start, parent);
+    let tv = engine.config.tv.entity.clone();
+    verdict_ha(&mut engine, start, STREAM_PATH_SHOW_MS + 3000, tv, "on");
+    assert!(
+        engine.decisions.is_empty(),
+        "configured direct observation is still authoritative"
+    );
+    drain_quiet_show_deadlines(&mut engine, start, 3400);
+    let actions = verdict_event(
+        &mut engine,
+        start,
+        STREAM_PATH_SHOW_MS + 3500,
+        Event::TvDirectUnavailable,
+    );
+    assert!(actions.is_empty());
+    assert_retry_deadline(&mut engine, start, 8000, parent);
+}
+
+#[test]
+fn show_stream_path_rejects_a_tv_on_run_from_before_room_off() {
+    use choregos::config::StartWake;
+
+    for direct in [false, true] {
+        let (mut engine, start) = console_engine(StartWake::Off, true);
+        let config = std::sync::Arc::make_mut(&mut engine.config);
+        config.device[0].verify_standby = false;
+        let tv = config.tv.entity.clone();
+        if direct {
+            configure_stream_path_direct_tv(config);
+            tv_sample(&mut engine, start, 4000, 4000, DirectPower::On);
+        } else {
+            verdict_ha(&mut engine, start, 4000, tv.clone(), "on");
+        }
+
+        // All-off releases the room 1.4 seconds before the next show.
+        verdict_event(&mut engine, start, 5600, Event::Command(Command::AllOff));
+        let actions = verdict_event(&mut engine, start, 8600, Event::Tick);
+        assert!(actions.contains(&Action::TvOff));
+        let parent = take_stream_path_show(&mut engine, start);
+        assert!(engine.decisions[0].actions.contains(&Action::WakeTv));
+
+        if direct {
+            assert!(stream_path_tv_power(&mut engine, start, 800, DirectPower::On).is_empty());
+        } else {
+            let actions = verdict_event(
+                &mut engine,
+                start,
+                STREAM_PATH_SHOW_MS + 800,
+                Event::HaState {
+                    entity: tv.clone(),
+                    state: "on".into(),
+                    attrs: BTreeMap::new(),
+                    changed: None,
+                    updated: None,
+                },
+            );
+            assert!(actions.is_empty());
+        }
+        assert_settle_waits_for_tv(&mut engine, start, parent);
+        if direct {
+            assert!(
+                stream_path_tv_power(&mut engine, start, 2800, DirectPower::Unreachable).is_empty()
+            );
+        } else {
+            verdict_ha(
+                &mut engine,
+                start,
+                STREAM_PATH_SHOW_MS + 2800,
+                tv.clone(),
+                "unavailable",
+            );
+        }
+        assert!(stream_path_report(&mut engine, start, 3000).is_empty());
+        drain_without_stream_path(&mut engine, start, 10000);
+    }
+}
+
+#[test]
+fn tv_off_then_on_before_settle_starts_a_new_stability_interval() {
+    let (mut engine, start, parent) = stream_path_fixture(|_| {});
+    assert!(stream_path_tv_power(&mut engine, start, 500, DirectPower::Off).is_empty());
+    assert!(stream_path_tv_power(&mut engine, start, 1000, DirectPower::On).is_empty());
+    assert_settle_waits_for_tv(&mut engine, start, parent);
+    assert_send_on_tv_answer(&mut engine, start, 6000, parent);
+}
+
+#[test]
+fn tv_off_then_on_after_settle_rechecks_stability_before_resending() {
+    let (mut engine, start, parent) = stream_path_fixture(|_| {});
+    let actions = stream_path_tick(&mut engine, start, 2000);
+    assert_stream_path_settled(&engine, &actions, parent);
+    assert!(stream_path_tv_power(&mut engine, start, 2300, DirectPower::Off).is_empty());
+    assert!(stream_path_tv_power(&mut engine, start, 2500, DirectPower::On).is_empty());
+    assert_send_on_tv_answer(&mut engine, start, 7500, parent);
+}
+
+#[test]
+fn show_keeps_a_pre_settle_registration_while_waiting_for_tv_evidence() {
+    for tv_was_on in [false, true] {
+        let (mut engine, start, parent) = stream_path_fixture_with_tv(|_| {}, tv_was_on);
+        if !tv_was_on {
+            assert!(stream_path_tv_power(&mut engine, start, 500, DirectPower::Off).is_empty());
+        }
+        assert!(stream_path_report(&mut engine, start, 1500).is_empty());
+        assert!(stream_path_tv_power(&mut engine, start, 1800, DirectPower::On).is_empty());
+        if tv_was_on {
+            let actions = stream_path_tick(&mut engine, start, 2000);
+            assert_stream_path_settled(&engine, &actions, parent);
+            assert_retry_deadline(&mut engine, start, 3500, parent);
+        } else {
+            assert_settle_waits_for_tv(&mut engine, start, parent);
+            assert_send_on_tv_answer(&mut engine, start, 6800, parent);
+        }
+    }
+}
+
+#[test]
+fn show_waits_for_a_direct_tv_sample_queried_after_the_show() {
+    let (mut engine, start, parent) = stream_path_fixture_with_tv(|_| {}, true);
+    // Arrival after the show is not enough if this query left beforehand.
+    tv_sample(
+        &mut engine,
+        start,
+        STREAM_PATH_SHOW_MS + 1000,
+        STREAM_PATH_SHOW_MS as i64 - 1,
+        DirectPower::On,
+    );
+    assert_settle_waits_for_tv(&mut engine, start, parent);
+    drain_quiet_show_deadlines(&mut engine, start, 8000);
+    let actions = stream_path_tv_power(&mut engine, start, 9000, DirectPower::On);
+    assert_stream_path_row(&engine, &actions, parent);
+}
+
+#[test]
+fn slow_first_tv_answer_then_unreachable_requires_a_new_on_run() {
+    let (mut engine, start, parent) = stream_path_direct_tv_fixture();
+    assert_settle_waits_for_tv(&mut engine, start, parent);
+    drain_quiet_show_deadlines(&mut engine, start, 17199);
+    assert!(
+        stream_path_tv_answer(&mut engine, start, 17200, 12000, DirectPower::On).is_empty(),
+        "the first answer does not inherit the time spent waiting for its reply"
+    );
+    assert!(stream_path_tv_power(&mut engine, start, 17400, DirectPower::Unreachable).is_empty());
+    assert!(stream_path_tv_power(&mut engine, start, 20000, DirectPower::On).is_empty());
+    assert!(stream_path_tv_power(&mut engine, start, 24999, DirectPower::On).is_empty());
+    assert_send_on_tv_answer(&mut engine, start, 25000, parent);
+}
+
+#[test]
+fn stable_tv_sends_once_without_another_matching_address_report() {
+    let (mut engine, start, parent) = stream_path_direct_tv_fixture();
+    assert_settle_waits_for_tv(&mut engine, start, parent);
+    drain_quiet_show_deadlines(&mut engine, start, 7999);
+    assert!(stream_path_tv_power(&mut engine, start, 8000, DirectPower::On).is_empty());
+    assert_send_on_tv_answer(&mut engine, start, 13000, parent);
+    drain_quiet_show_deadlines(&mut engine, start, 15000);
+    assert!(stream_path_tv_power(&mut engine, start, 15000, DirectPower::On).is_empty());
+    drain_quiet_show_deadlines(&mut engine, start, 61000);
+}
+
+#[test]
+fn ha_only_tv_off_does_not_send_stream_path_at_settle() {
+    use choregos::config::StartWake;
+
+    let (mut engine, start) = console_engine(StartWake::Off, true);
+    let tv = engine.config.tv.entity.clone();
+    verdict_ha(&mut engine, start, 4000, tv, "off");
+    let parent = take_stream_path_show(&mut engine, start);
+    assert_settle_waits_for_tv(&mut engine, start, parent);
+    drain_without_stream_path(&mut engine, start, 10000);
+}
+
+#[test]
+fn ha_clock_ahead_uses_receipt_for_the_stability_deadline() {
+    use choregos::config::StartWake;
+
+    let (mut engine, start) = console_engine(StartWake::Off, true);
+    let parent = take_stream_path_show(&mut engine, start);
+    assert_settle_waits_for_tv(&mut engine, start, parent);
+    drain_quiet_show_deadlines(&mut engine, start, 16999);
+    let tv = engine.config.tv.entity.clone();
+    let actions = verdict_event(
+        &mut engine,
+        start,
+        STREAM_PATH_SHOW_MS + 17000,
+        Event::HaState {
+            entity: tv,
+            state: "on".into(),
+            attrs: BTreeMap::new(),
+            changed: Some(
+                wall() + chrono::Duration::milliseconds((STREAM_PATH_SHOW_MS + 17200) as i64),
+            ),
+            updated: None,
+        },
+    );
+    assert!(actions.is_empty());
+    assert_retry_deadline(&mut engine, start, 22000, parent);
+}
+
+#[test]
+fn stream_path_stability_does_not_count_time_after_a_lone_on_answer() {
+    let (mut engine, start, parent) = stream_path_direct_tv_fixture();
+    assert_settle_waits_for_tv(&mut engine, start, parent);
+    drain_quiet_show_deadlines(&mut engine, start, 16999);
+    assert!(stream_path_tv_power(&mut engine, start, 17000, DirectPower::On).is_empty());
+    assert!(stream_path_report(&mut engine, start, 21000).is_empty());
+    assert_eq!(
+        engine.next_deadline(),
+        Some(start + Duration::from_millis(STREAM_PATH_SHOW_MS + 22500))
+    );
+    // The address quiet timer fires without a second TV answer.
+    drain_quiet_show_deadlines(&mut engine, start, 61000);
+}
+
+#[test]
+fn stream_path_stability_ha_deadline_ignores_receiver_events() {
+    use choregos::config::StartWake;
+
+    let (mut engine, start) = console_engine(StartWake::Off, true);
+    let parent = take_stream_path_show(&mut engine, start);
+    assert_settle_waits_for_tv(&mut engine, start, parent);
+    drain_quiet_show_deadlines(&mut engine, start, 16999);
+    let tv = engine.config.tv.entity.clone();
+    let receiver = engine.config.receiver.entity.clone();
+    verdict_ha(&mut engine, start, STREAM_PATH_SHOW_MS + 17000, tv, "on");
+    verdict_ha(
+        &mut engine,
+        start,
+        STREAM_PATH_SHOW_MS + 18000,
+        receiver,
+        "on",
+    );
+    assert_retry_deadline(&mut engine, start, 22000, parent);
+}
+
+#[test]
+fn shadow_breaks_the_direct_tv_answer_run() {
+    use choregos::config::StartWake;
+
+    let (mut engine, start) = console_engine(StartWake::Off, true);
+    configure_stream_path_direct_tv(std::sync::Arc::make_mut(&mut engine.config));
+    tv_sample(&mut engine, start, 4000, 4000, DirectPower::On);
+    for (ms, mode) in [(4500, Mode::Shadow), (9500, Mode::Active)] {
+        verdict_event(
+            &mut engine,
+            start,
+            ms,
+            Event::Command(Command::SetMode(mode)),
+        );
+    }
+
+    let parent = take_stream_path_show(&mut engine, start);
+    assert!(stream_path_tv_power(&mut engine, start, 500, DirectPower::On).is_empty());
+    assert_settle_waits_for_tv(&mut engine, start, parent);
+    assert_send_on_tv_answer(&mut engine, start, 5500, parent);
 }
 
 #[test]
@@ -11976,23 +12484,23 @@ fn show_stream_path_before_settle_keeps_only_a_future_arm() {
 }
 
 #[test]
-fn show_stream_path_cannot_send_at_or_after_boot_expiry() {
+fn show_stream_path_cannot_send_at_or_after_its_own_window() {
     // Includes an arm due on the expiry boundary and an 84 after expiry.
-    for reported in [28500, 30001] {
+    for reported in [58500, 60001] {
         let (mut engine, start, parent) = stream_path_fixture(|_| {});
         let actions = stream_path_tick(&mut engine, start, 2000);
         assert_stream_path_settled(&engine, &actions, parent);
         drain_without_stream_path(&mut engine, start, reported - 1);
         assert!(stream_path_report(&mut engine, start, reported).is_empty());
         drain_without_stream_path(&mut engine, start, reported + 1500);
-        assert!(stream_path_report(&mut engine, start, 33000).is_empty());
-        drain_without_stream_path(&mut engine, start, 39000);
+        assert!(stream_path_report(&mut engine, start, 63000).is_empty());
+        drain_without_stream_path(&mut engine, start, 69000);
     }
 
     let (mut engine, start, _) = stream_path_fixture(|config| {
-        config.timing.takeover_settle_ms = 30000;
+        config.timing.takeover_settle_ms = 60000;
     });
-    let actions = stream_path_tick(&mut engine, start, 30000);
+    let actions = stream_path_tick(&mut engine, start, 60000);
     assert_eq!(engine.decisions.last().unwrap().reason, "takeover_settled");
     assert_no_stream_path(&engine, &actions);
 }
@@ -12301,6 +12809,8 @@ fn already_show_does_not_open_a_stream_path_claim() {
     use choregos::{config::StartWake, state::ConsoleState::Awake};
 
     let (mut engine, start) = console_engine(StartWake::Off, true);
+    let tv = engine.config.tv.entity.clone();
+    verdict_ha(&mut engine, start, STREAM_PATH_SHOW_MS - 4000, tv, "on");
     verdict_event(
         &mut engine,
         start,
@@ -12322,6 +12832,8 @@ fn on_to_on_show_arms_stream_path_and_a_new_show_starts_a_fresh_claim() {
     let config = std::sync::Arc::make_mut(&mut engine.config);
     config.device[0].verify_standby = false;
     config.device[2].takeover = Takeover::None;
+    configure_stream_path_direct_tv(config);
+    tv_sample(&mut engine, start, 4000, 4000, DirectPower::On);
     console_frame(&mut engine, start, 5000, 8, 0, "0D");
     verdict_event(&mut engine, start, 7000, Event::Tick);
     console_frame(&mut engine, start, 7500, 4, 0, "04");
@@ -12336,6 +12848,7 @@ fn on_to_on_show_arms_stream_path_and_a_new_show_starts_a_fresh_claim() {
         (Some(RolePower::On), Some(RolePower::On))
     );
     let parent = decision.id;
+    assert!(stream_path_tv_power(&mut engine, start, 1, DirectPower::On).is_empty());
     let actions = stream_path_tick(&mut engine, start, 2000);
     assert_stream_path_settled(&engine, &actions, parent);
     stream_path_report(&mut engine, start, 2300);
@@ -12355,6 +12868,7 @@ fn on_to_on_show_arms_stream_path_and_a_new_show_starts_a_fresh_claim() {
     assert_eq!(next.reason, "api_show");
     assert_ne!(next.id, parent);
     let parent = next.id;
+    assert!(stream_path_tv_power(&mut engine, start, 5001, DirectPower::On).is_empty());
     drain_without_stream_path(&mut engine, start, 6999);
     let actions = stream_path_tick(&mut engine, start, 7000);
     assert_stream_path_settled(&engine, &actions, parent);

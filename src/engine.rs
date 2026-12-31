@@ -33,7 +33,7 @@ mod identity_rows;
 mod start;
 mod stream_path;
 use expectations::PendingDecision;
-use stream_path::StreamPathClaim;
+use stream_path::{StreamPathClaim, StreamPathTv};
 /// HA attributes read by the decision engine and therefore needed in replay traces.
 pub const HA_ATTRS: &[&str] = &["source"];
 
@@ -420,6 +420,7 @@ pub struct Engine {
     settle: Option<(Instant, String, bool, u64)>,
     show_busy_until: Option<Instant>,
     stream_path: Option<StreamPathClaim>,
+    stream_path_tv: StreamPathTv,
     standby_verifications: Vec<StandbyVerification>,
     signals: BTreeMap<u8, Vec<PowerEvent>>,
     resync_at: Option<Instant>,
@@ -476,6 +477,7 @@ impl Engine {
             settle: None,
             show_busy_until: None,
             stream_path: None,
+            stream_path_tv: StreamPathTv::default(),
             standby_verifications: vec![],
             signals: BTreeMap::new(),
             resync_at: None,
@@ -687,6 +689,7 @@ impl Engine {
     }
 
     fn handle_tv_direct_unavailable(&mut self) {
+        self.stream_path_tv.clear_direct();
         self.tv_direct = None;
         self.tv_last_usable = None;
         self.tv_run = None;
@@ -744,6 +747,9 @@ impl Engine {
             Some(previous) if previous.state == state => previous.changed,
             _ => Some(wall),
         });
+        if entity == self.config.tv.entity {
+            self.stream_path_tv.observe_ha(changed, wall, self.now);
+        }
         self.ha.insert(
             entity,
             HaState {
@@ -757,6 +763,7 @@ impl Engine {
     }
 
     fn observe_tv_power(&mut self, state: DirectPower, at: DateTime<Utc>) {
+        self.stream_path_tv.observe_direct(state, at, self.now);
         self.tv_direct = Some((state, at));
         DirectRun::observe(&mut self.tv_run, state, at);
         self.tv_unreachable_streak = if state == DirectPower::Unreachable {
@@ -785,6 +792,10 @@ impl Engine {
         self.cancel_reconfigured_expectations(&config);
         let bridge_changed = self.config.bridge != config.bridge;
         let previous_config = std::mem::replace(&mut self.config, config);
+        self.stream_path_tv.clear_direct();
+        if self.config.tv.entity != previous_config.tv.entity {
+            self.stream_path_tv.clear_ha();
+        }
         self.intent.receiver_source = None;
         self.tv_direct = None;
         self.receiver_direct = None;
@@ -1216,6 +1227,7 @@ impl Engine {
     fn command_set_mode(&mut self, mode: Mode) {
         if mode == Mode::Shadow {
             self.stream_path = None;
+            self.stream_path_tv.clear_direct();
             self.release_unconfirmed_starts();
         }
         Arc::make_mut(&mut self.config).mode = mode;
@@ -1806,12 +1818,14 @@ impl Engine {
     }
     fn power_is_on(&self, entity: &str) -> bool {
         self.ha.get(entity).is_some_and(|cached| {
-            cached.state == "on"
-                && self
-                    .intent
-                    .off_at
-                    .is_none_or(|off_at| cached.changed.is_some_and(|changed| changed > off_at))
+            cached.state == "on" && self.power_run_after_room_off(cached.changed)
         })
+    }
+
+    fn power_run_after_room_off(&self, started: Option<DateTime<Utc>>) -> bool {
+        self.intent
+            .off_at
+            .is_none_or(|off_at| started.is_some_and(|at| at > off_at))
     }
     fn fake_tv(&self, frame: &Frame) -> Vec<Action> {
         if frame.from == self.bus.bridge || frame.from >= 15 {

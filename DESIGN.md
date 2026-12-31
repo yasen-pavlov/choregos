@@ -1202,20 +1202,35 @@ trigger of its `api_show` decision. It runs the ordinary takeover (§5.4):
 wake the TV if needed, stop displaced roles according to their takeover
 policies, stop Sonos if playing and turn on the receiver if needed. The
 `takeover_settled` step selects the receiver input and applies the preset, with
-the same expectations and verdicts as manual takeover. It ends with a CEC Set
-Stream Path (`86`) broadcast for the role's verified physical address. This
-asks the console to announce itself; it does not change the TV's own input.
+the same expectations and verdicts as manual takeover. If the TV is observed
+on at settle, the row ends with a CEC Set Stream Path (`86`) broadcast for the
+role's verified physical address. Otherwise the ordinary settle still happens
+and the broadcast waits. The broadcast asks the console to announce itself;
+it does not change the TV's own input.
 The request never wakes the selected console: in rest mode it returns
 `asleep`. Wake the console separately and wait for its probe to report awake
 before requesting `show`.
 
-If the console reports its address again, wait 1.5 seconds after its last
-matching report, then resend once for that burst. An arm already due at
-settle is served by the settle broadcast; a later one waits until at least
-1.5 seconds after that broadcast. The first broadcast can reach the bus before
-the receiver has taken the source call; the later sends cover that case.
-There are at most three broadcasts per show, all within `boot_s`. Each retry
-is recorded as `show_stream_path` under the `api_show` decision.
+Every broadcast uses the TV power expectation's current observation source.
+For direct observation, the latest query must have been sent after the show
+and reported On. The On run's first query must have been sent after Choregos
+last turned the room off, and at least five seconds must separate the first
+and latest On answers as received. With HA as the source, use the state change
+time for the room-off and five-second checks, treating a future change time as
+the receipt time for the stability wait. This avoids mistaking a slow first
+response from a waking TV for five seconds of stable On.
+
+After settle, send when those conditions hold and the last matching address
+report is at least 1.5 seconds old. A matching report still arms its quiet
+timer; if the TV is not ready then, the send waits for evidence. Only HA's
+stability wait has its own timer; direct readiness advances on answers.
+No two broadcasts are
+closer than 1.5 seconds. An arm already due at settle is served by the settle
+broadcast; a later one waits at least 1.5 seconds after that broadcast. The
+executor can still put a settle broadcast on the bus before the receiver has
+taken the source call. There are at most three broadcasts in the 60 seconds
+after a show. Each send after settle is recorded as `show_stream_path` under
+the `api_show` decision.
 
 The claim is cancelled, including any unsent settle broadcast, when the
 console announces itself or its probe reports standby. An unreachable sample

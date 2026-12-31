@@ -10,7 +10,7 @@ pub(super) const RESYNC_WINDOW: Duration = Duration::from_secs(5);
 const LATE_REPEATS: u8 = 3;
 
 impl Engine {
-    pub(super) fn probe_policy(&self, role: &str) -> Option<(StartWake, Duration)> {
+    fn probe_policy(&self, role: &str) -> Option<(StartWake, Duration)> {
         let probe = self
             .config
             .device

@@ -240,8 +240,20 @@ impl Engine {
         }
     }
 
+    /// The current On sample from the TV power expectation's observation source.
+    /// The timestamp is the direct query time or the HA state change time.
+    pub(super) fn tv_observed_on_sample(&self) -> Option<(Via, DateTime<Utc>)> {
+        let (via, power, at) =
+            self.newest_independent_sample("tv", Field::Power, self.tv_power_sources(), None)?;
+        (power == "on").then_some((via, at))
+    }
+
+    fn tv_power_sources(&self) -> &[Via] {
+        tv_sources(&self.config, !self.tv_direct_unavailable)
+    }
+
     fn tv_expectation(&self, value: &str) -> Expectation {
-        let via = tv_sources(&self.config, !self.tv_direct_unavailable).to_vec();
+        let via = self.tv_power_sources().to_vec();
         self.expectation(
             "tv",
             Field::Power,
