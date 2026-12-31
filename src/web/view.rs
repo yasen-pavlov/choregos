@@ -254,6 +254,11 @@ const REASONS: &[(&str, ReasonGroup, &str)] = &[
         "An operator asked this role to take over the room.",
     ),
     (
+        "api_show",
+        ReasonGroup::Wake,
+        "A client of the machine API asked to put this role, already awake by its probe, on the TV; Choregos treats it as a take-over.",
+    ),
+    (
         "resync_complete",
         ReasonGroup::Wake,
         "A signal held back during warm-up was applied once the bus model settled.",
@@ -1447,6 +1452,7 @@ username = "admin"
             ("PowerOn", Wake),
             ("ReportPhysicalAddress", Wake),
             ("manual_takeover", Wake),
+            ("api_show", Wake),
             ("resync_complete", Wake),
             ("console_start", Wake),
             ("Standby", Standby),
@@ -1484,7 +1490,7 @@ username = "admin"
             ("startup_source_ignored", Service),
             ("sonos_volume", Other),
         ];
-        assert_eq!(literals.len(), 42);
+        assert_eq!(literals.len(), 43);
         for (literal, group) in literals {
             assert_eq!(reason_group(literal), group, "{literal}");
             let sentence = reason_sentence(literal).unwrap_or_else(|| panic!("{literal}"));

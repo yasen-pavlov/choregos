@@ -1,4 +1,5 @@
-//! JSON API for a machine client: the room's state and one key press on the active source.
+//! JSON API for a machine client: the room's state, one key press on the active source and
+//! putting an awake role on the TV.
 //!
 //! `auth::require_bearer` guards the whole group before anything here runs. Every refusal is
 //! an `ApiError`, so it has the same JSON shape, and no message quotes the request.
@@ -10,14 +11,14 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 
 use crate::{
-    state::{AppState, Mode, PressError, PressResult},
+    state::{AppState, Mode, PressError, PressResult, ProbeReading, ShowError, ShowResult},
     web::view,
 };
 
-/// Largest accepted `press` body in bytes.
+/// Largest accepted request body in bytes.
 const MAX_BODY: usize = 1024;
 
 #[derive(Serialize)]
@@ -74,6 +75,39 @@ pub(crate) async fn press(
     State(app): State<AppState>,
     request: Request,
 ) -> Result<Json<PressResult>, ApiError> {
+    let PressRequest { key, role } = read_object(
+        request,
+        "The body must be a JSON object with a string key, an optional string role and nothing else.",
+    )
+    .await?;
+    Ok(Json(app.press_key(&key, role.as_deref()).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShowRequest {
+    role: String,
+}
+
+pub(crate) async fn show(
+    State(app): State<AppState>,
+    request: Request,
+) -> Result<Json<ShowResult>, ApiError> {
+    const SHAPE: &str =
+        "The body must be a JSON object with a non-empty string role and nothing else.";
+    let ShowRequest { role } = read_object(request, SHAPE).await?;
+    if role.is_empty() {
+        return Err(ApiError::BadRequest(SHAPE));
+    }
+    Ok(Json(app.show(&role).await?))
+}
+
+/// The body rules every POST shares: JSON content type, size limit, one object. `shape` is
+/// the refusal of a body that is not the object `T` describes.
+async fn read_object<T: DeserializeOwned>(
+    request: Request,
+    shape: &'static str,
+) -> Result<T, ApiError> {
     if !is_json(request.headers()) {
         return Err(ApiError::BadRequest(
             "There must be exactly one valid Content-Type, application/json.",
@@ -84,10 +118,7 @@ pub(crate) async fn press(
         .map_err(|_| {
             ApiError::BadRequest("The body could not be read or is larger than 1024 bytes.")
         })?;
-    let PressRequest { key, role } = parse(&body).ok_or(ApiError::BadRequest(
-        "The body must be a JSON object with a string key, an optional string role and nothing else.",
-    ))?;
-    Ok(Json(app.press_key(&key, role.as_deref()).await?))
+    parse(&body).ok_or(ApiError::BadRequest(shape))
 }
 
 /// Exactly one `Content-Type`: `application/json` with well-formed parameters, if any.
@@ -155,7 +186,7 @@ fn strip_quoted(text: &str) -> Option<&str> {
     }
 }
 
-fn parse(body: &Bytes) -> Option<PressRequest> {
+fn parse<T: DeserializeOwned>(body: &Bytes) -> Option<T> {
     // Serde also reads a struct from an array of its field values; only an object is allowed.
     if !body.trim_ascii_start().starts_with(b"{") {
         return None;
@@ -183,6 +214,8 @@ pub(crate) enum ApiError {
     BadRequest(&'static str),
     #[error(transparent)]
     Press(#[from] PressError),
+    #[error(transparent)]
+    Show(#[from] ShowError),
 }
 
 #[derive(Serialize)]
@@ -191,6 +224,8 @@ struct ErrorBody {
     message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     active_role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    probe: Option<ProbeReading>,
     #[serde(flatten)]
     frames: Option<PressResult>,
 }
@@ -204,33 +239,43 @@ impl IntoResponse for ApiError {
             Self::BadRequest(_) | Self::Press(PressError::BadRequest) => {
                 (StatusCode::BAD_REQUEST, "bad_request")
             }
-            Self::Press(PressError::Unavailable) => {
+            Self::Show(ShowError::UnknownRole) => (StatusCode::NOT_FOUND, "unknown_role"),
+            Self::Press(PressError::Unavailable) | Self::Show(ShowError::Unavailable) => {
                 (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
             }
-            Self::Press(PressError::Unsupported) => (StatusCode::CONFLICT, "unsupported"),
-            Self::Press(PressError::Shadow) => (StatusCode::CONFLICT, "shadow"),
-            Self::Press(PressError::NotReady) => (StatusCode::CONFLICT, "not_ready"),
+            Self::Press(PressError::Unsupported) | Self::Show(ShowError::Unsupported) => {
+                (StatusCode::CONFLICT, "unsupported")
+            }
+            Self::Press(PressError::Shadow) | Self::Show(ShowError::Shadow) => {
+                (StatusCode::CONFLICT, "shadow")
+            }
+            Self::Press(PressError::NotReady) | Self::Show(ShowError::NotReady) => {
+                (StatusCode::CONFLICT, "not_ready")
+            }
             Self::Press(PressError::NoActiveSource) => (StatusCode::CONFLICT, "no_active_source"),
             Self::Press(PressError::NotActive { .. }) => (StatusCode::CONFLICT, "not_active"),
-            Self::Press(PressError::Busy) => (StatusCode::CONFLICT, "busy"),
+            Self::Show(ShowError::Asleep { .. }) => (StatusCode::CONFLICT, "asleep"),
+            Self::Press(PressError::Busy) | Self::Show(ShowError::Busy) => {
+                (StatusCode::CONFLICT, "busy")
+            }
             Self::Press(PressError::SendFailed(_)) => (StatusCode::BAD_GATEWAY, "send_failed"),
         };
-        let message = self.to_string();
-        let (active_role, frames) = match self {
-            Self::Press(PressError::NotActive { active_role }) => (Some(active_role), None),
-            Self::Press(PressError::SendFailed(result)) => (None, Some(result)),
-            _ => (None, None),
+        let mut body = ErrorBody {
+            error,
+            message: self.to_string(),
+            active_role: None,
+            probe: None,
+            frames: None,
         };
-        let mut response = (
-            status,
-            Json(ErrorBody {
-                error,
-                message,
-                active_role,
-                frames,
-            }),
-        )
-            .into_response();
+        match self {
+            Self::Press(PressError::NotActive { active_role }) => {
+                body.active_role = Some(active_role);
+            }
+            Self::Press(PressError::SendFailed(result)) => body.frames = Some(result),
+            Self::Show(ShowError::Asleep { probe }) => body.probe = Some(probe),
+            _ => {}
+        }
+        let mut response = (status, Json(body)).into_response();
         if status == StatusCode::UNAUTHORIZED {
             response
                 .headers_mut()

@@ -36,6 +36,7 @@ pub(crate) const STYLESHEET: &str = "choregos.css";
 const API_PREFIX: &str = "/api/v1";
 const API_STATE: &str = "/api/v1/state";
 const API_PRESS: &str = "/api/v1/press";
+const API_SHOW: &str = "/api/v1/show";
 const SESSION_COOKIE: &str = "choregos_session";
 const SESSION_IDLE_DAYS: i64 = 7;
 const ANONYMOUS_IDLE_MINUTES: i64 = 15;
@@ -155,6 +156,7 @@ fn machine_api(state: AppState, token: Secret) -> Router {
     let routes = Router::new()
         .route(API_STATE, get(routes::api::state))
         .route(API_PRESS, post(routes::api::press))
+        .route(API_SHOW, post(routes::api::show))
         .fallback(routes::api::not_found)
         .method_not_allowed_fallback(routes::api::method_not_allowed)
         .with_state(state);
@@ -184,7 +186,7 @@ async fn no_store(mut response: Response) -> Response {
 /// the known routes are named.
 fn logged_path(path: &str) -> &str {
     match path.strip_prefix(API_PREFIX) {
-        _ if path == API_STATE || path == API_PRESS => path,
+        _ if [API_STATE, API_PRESS, API_SHOW].contains(&path) => path,
         Some(rest) if rest.is_empty() || rest.starts_with('/') => "/api/v1/*",
         _ if resembles_api_path(path) => "/api/*",
         _ => path,

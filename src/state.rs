@@ -174,6 +174,54 @@ impl AppState {
         result.await.map_err(|_| CommandError::Unavailable)?
     }
 
+    /// Does not authenticate the caller. Dropping the future does not cancel a taken request.
+    pub async fn show(&self, role: &str) -> Result<ShowResult, ShowError> {
+        use crate::runtime::{Input, Request, ShowReply};
+        use tokio::{sync::oneshot, time};
+
+        let deadline = time::Instant::now() + std::time::Duration::from_secs(5);
+        let sender = self
+            .inner
+            .runtime
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(sender) = sender else {
+            // Before attachment there is no engine task; the initial snapshot knows the roles.
+            let snapshot = self
+                .inner
+                .snapshot
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return Err(if snapshot.roles.iter().any(|entry| entry.role == role) {
+                ShowError::Unavailable
+            } else {
+                ShowError::UnknownRole
+            });
+        };
+        let (accepted, mut admission) = oneshot::channel();
+        let (result, answer) = oneshot::channel();
+        let request = Input::Request(Request::Show {
+            role: role.to_owned(),
+            deadline,
+            reply: ShowReply { accepted, result },
+        });
+        let taken = time::timeout_at(deadline, async {
+            sender.send(request).await.map_err(|_| ())?;
+            (&mut admission).await.map_err(|_| ())
+        })
+        .await;
+        if !matches!(taken, Ok(Ok(()))) {
+            // Close before checking for a racing admission: either the engine
+            // already took the request, or it can no longer take it.
+            admission.close();
+            if admission.try_recv().is_err() {
+                return Err(ShowError::Unavailable);
+            }
+        }
+        answer.await.map_err(|_| ShowError::Unavailable)?
+    }
+
     /// Presses a named machine-API key on the engine's active source. If `role`
     /// is given it must still be active when the engine authorizes the press.
     /// This does not authenticate the caller. Dropping the future after dispatch
@@ -370,6 +418,7 @@ pub enum Command {
     Forget(u8),
     SendRaw { to: u8, data: Vec<u8> },
     Takeover(String),
+    Show(String),
     Standby(String),
 }
 
@@ -381,6 +430,47 @@ pub enum CommandError {
     Invalid(String),
     #[error("configuration error: {0}")]
     Config(#[from] ConfigError),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ShowResult {
+    pub role: String,
+    pub result: ShowOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShowOutcome {
+    Taken,
+    Already,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeReading {
+    Standby,
+    Unreachable,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ShowError {
+    #[error("The role is not configured.")]
+    UnknownRole,
+    #[error("The runtime or bridge is unavailable.")]
+    Unavailable,
+    #[error("The role has no power probe.")]
+    Unsupported,
+    #[error("Show requests are disabled in shadow mode.")]
+    Shadow,
+    #[error("The bridge is warming or resyncing, or the role has no verified address.")]
+    NotReady,
+    #[error("The power probe has not recently reported the role awake.")]
+    Asleep { probe: ProbeReading },
+    #[error("A previous show request is still settling.")]
+    Busy,
 }
 
 /// Per-frame outcome. Serializes as the machine API's lower-snake-case status.

@@ -2,6 +2,24 @@
 
 Deviations from DESIGN.md agreed in review. Newest first.
 
+## 2026-12-31 — Show an awake, probed role without waiting for CEC
+
+- `show` is only for configured roles with a power probe. Require a fresh awake
+  reading and a verified CEC address; never wake the selected device. A caller
+  can wake it separately and request `show` once it answers the probe.
+- Reuse the normal takeover and receiver settle. Send no Set Stream Path
+  (`86`): in one earlier check with the room off, it did not make the awake
+  console announce or select itself.
+- An explicit order outranks probe-based start ordering. Clear the selected
+  role's start episode after the takeover so later announcements are ordinary
+  On signals, including a real wake after that role went Off. Take an On-to-On
+  `show` for an unconfirmed early wake instead of leaving it to expire; keep
+  the pending preset.
+- Role power is not persisted. A restart during an unannounced shown session
+  can leave the room on but the role Off, so the console's rest no longer
+  releases the room. A new `show` after address verification, an ordinary
+  start or all-off repairs it.
+
 ## 2026-12-27 — Machine keys go only to the active source
 
 - “Pause before Standby” showed that sending User Control Pause to a displaced

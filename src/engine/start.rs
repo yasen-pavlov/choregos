@@ -2,8 +2,8 @@
 use super::{
     Action, ConsoleState, DateTime, Decision, DecisionTrigger, DirectPower, Duration, Engine,
     Event, Frame, GIVE_DEVICE_POWER_STATUS, Instant, Mode, PLAY, PLAY_MODE_STILL, PowerEvent,
-    RolePower, RoleState, RoomPower, STANDBY, StandbyVerification, StartEvidence, StartState,
-    StartWake, Takeover, TimerKind, Utc, Value, Verdict, json,
+    ProbeReading, RolePower, RoleState, RoomPower, STANDBY, ShowError, StandbyVerification,
+    StartEvidence, StartState, StartWake, Takeover, TimerKind, Utc, Value, Verdict, json,
 };
 
 pub(super) const RESYNC_WINDOW: Duration = Duration::from_secs(5);
@@ -46,14 +46,15 @@ impl Engine {
         sample: ConsoleState,
         at: DateTime<Utc>,
     ) -> Vec<Action> {
-        let sent_at = self
+        let probe_sent_at = self
             .now
-            .checked_sub((self.wall - at).to_std().unwrap_or_default())
-            .unwrap_or(self.now);
+            .checked_sub((self.wall - at).to_std().unwrap_or_default());
         let Some(state) = self.roles.get_mut(role) else {
             return vec![];
         };
         state.direct = Some((sample, at));
+        state.probe_sent_at = probe_sent_at;
+        let sent_at = probe_sent_at.unwrap_or(self.now);
         state.observe_probe_run(sample, sent_at);
         let mut actions = if self.config.mode == Mode::Shadow {
             state.start = None;
@@ -779,6 +780,27 @@ impl StartState {
 }
 
 impl RoleState {
+    pub(super) fn require_awake_probe(
+        &self,
+        now: Instant,
+        max_age: Duration,
+    ) -> Result<(), ShowError> {
+        let reading = if self
+            .probe_sent_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= max_age)
+        {
+            match self.direct.map(|(sample, _)| sample) {
+                Some(ConsoleState::Awake) => return Ok(()),
+                Some(ConsoleState::Standby) => ProbeReading::Standby,
+                Some(ConsoleState::Unreachable) => ProbeReading::Unreachable,
+                None => ProbeReading::Unknown,
+            }
+        } else {
+            ProbeReading::Unknown
+        };
+        Err(ShowError::Asleep { probe: reading })
+    }
+
     pub(super) fn unconfirmed_start_wake(&self) -> bool {
         self.start
             .as_ref()

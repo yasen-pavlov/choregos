@@ -15,7 +15,10 @@ use crate::{
     },
     config::{Config, PowerEvent, Presence, StartWake, Takeover},
     identity::{self, Resolution},
-    state::{BusPower, Command, ConsoleState, DirectPower, Mode, RolePower, RoomIntent, RoomPower},
+    state::{
+        BusPower, Command, ConsoleState, DirectPower, Mode, ProbeReading, RolePower, RoomIntent,
+        RoomPower, ShowError, ShowOutcome,
+    },
 };
 use chrono::{DateTime, Timelike, Utc};
 use serde_json::{Value, json};
@@ -85,6 +88,7 @@ pub struct RoleState {
     pub last_event: Option<String>,
     pub direct: Option<(ConsoleState, DateTime<Utc>)>,
     pub on_since: Option<Instant>,
+    probe_sent_at: Option<Instant>,
     probe_run: Option<(ConsoleState, Instant)>,
     awake_at: Option<Instant>,
     start: Option<StartEvidence>,
@@ -101,6 +105,7 @@ impl Default for RoleState {
             last_event: None,
             direct: None,
             on_since: None,
+            probe_sent_at: None,
             probe_run: None,
             awake_at: None,
             start: None,
@@ -411,6 +416,7 @@ pub struct Engine {
     warm_until: Instant,
     off_at: Option<Instant>,
     settle: Option<(Instant, String, bool, u64)>,
+    show_busy_until: Option<Instant>,
     standby_verifications: Vec<StandbyVerification>,
     signals: BTreeMap<u8, Vec<PowerEvent>>,
     resync_at: Option<Instant>,
@@ -465,6 +471,7 @@ impl Engine {
             warm_until: now + Duration::from_secs(3),
             off_at: None,
             settle: None,
+            show_busy_until: None,
             standby_verifications: vec![],
             signals: BTreeMap::new(),
             resync_at: None,
@@ -557,6 +564,12 @@ impl Engine {
     pub fn handle(&mut self, event: Event, now: Instant, wall: DateTime<Utc>) -> Vec<Action> {
         self.decisions.clear();
         self.verdicts.clear();
+        if let Event::Command(Command::Show(role)) = &event
+            && self.validate_show(role, now) != Ok(ShowOutcome::Taken)
+        {
+            // A hand-fed or replayed refusal cannot advance even unrelated timers.
+            return vec![];
+        }
         self.stopped_roles.clear();
         self.now = now;
         self.wall = wall;
@@ -818,6 +831,7 @@ impl Engine {
         for device in &self.config.device {
             let role = self.roles.entry(device.role.clone()).or_default();
             role.direct = None;
+            role.probe_sent_at = None;
             let previous_probe = previous_config
                 .device
                 .iter()
@@ -1113,9 +1127,70 @@ impl Engine {
             Command::Takeover(role) => {
                 actions.extend(self.transition(&role, RolePower::On, "manual_takeover", now));
             }
+            Command::Show(role) => actions.extend(self.command_show(&role, now)),
             Command::Standby(role) => self.command_standby(&role, now, &mut actions),
             Command::AllOff => self.command_all_off(now, &mut actions),
         }
+        actions
+    }
+
+    /// Shared by live admission and replay. No timers or decisions are advanced here.
+    pub(crate) fn validate_show(&self, role: &str, now: Instant) -> Result<ShowOutcome, ShowError> {
+        let state = self.roles.get(role).ok_or(ShowError::UnknownRole)?;
+        if !self.bridge_online {
+            return Err(ShowError::Unavailable);
+        }
+        let probe = self
+            .config
+            .device
+            .iter()
+            .find(|device| device.role == role)
+            .and_then(|device| device.probe.as_ref())
+            .ok_or(ShowError::Unsupported)?;
+        if self.mode() == Mode::Shadow {
+            return Err(ShowError::Shadow);
+        }
+        if self.warming
+            || self.resync_running(now)
+            || self.identity.blocked.contains(role)
+            || !self
+                .identity
+                .roles
+                .get(role)
+                .and_then(|la| self.bus.entries.get(la))
+                .is_some_and(|entry| entry.verified)
+        {
+            return Err(ShowError::NotReady);
+        }
+        state.require_awake_probe(now, Duration::from_secs(10.max(3 * probe.idle_poll_s())))?;
+        if self.show_busy_until.is_some_and(|deadline| now < deadline) {
+            return Err(ShowError::Busy);
+        }
+        let provisional_wake =
+            probe.start_wake() == StartWake::Act && state.unconfirmed_start_wake();
+        Ok(
+            if state.power == RolePower::On
+                && self.intent.active_role.as_deref() == Some(role)
+                && !provisional_wake
+            {
+                ShowOutcome::Already
+            } else {
+                ShowOutcome::Taken
+            },
+        )
+    }
+
+    fn command_show(&mut self, role: &str, now: Instant) -> Vec<Action> {
+        self.show_busy_until =
+            Some(now + Duration::from_millis(self.config.timing.takeover_settle_ms));
+        let keep_preset = self
+            .settle
+            .as_ref()
+            .is_some_and(|(_, pending, preset, _)| pending == role && *preset);
+        let actions = self.apply_role_transition(role, RolePower::On, "api_show", now, keep_preset);
+        // Keep the start episode available for the decision's parent, then
+        // discard it so neither expiry nor late arbitration can act on it.
+        self.roles.get_mut(role).expect("configured role").start = None;
         actions
     }
 
@@ -1215,6 +1290,7 @@ impl Engine {
             Command::Forget(_) => "command_forget",
             Command::SendRaw { .. } => "command_send_raw",
             Command::Takeover(_) => "command_takeover",
+            Command::Show(_) => "command_show",
             Command::Standby(_) => "command_standby",
         }
     }
@@ -1305,10 +1381,23 @@ impl Engine {
         reason: &str,
         now: Instant,
     ) -> Vec<Action> {
-        let state = self.roles.get_mut(role).expect("configured role");
-        if state.power == target {
+        if self.roles[role].power == target {
             return vec![];
         }
+        self.apply_role_transition(role, target, reason, now, false)
+    }
+
+    /// An explicit show can also take over for an On role that is inactive or
+    /// was switched on by an unconfirmed early wake.
+    fn apply_role_transition(
+        &mut self,
+        role: &str,
+        target: RolePower,
+        reason: &str,
+        now: Instant,
+        keep_preset: bool,
+    ) -> Vec<Action> {
+        let state = self.roles.get_mut(role).expect("configured role");
         let previous = state.power;
         state.power = target;
         if !self.warming
@@ -1333,7 +1422,7 @@ impl Engine {
         let first_decision = self.decisions.len();
         let mut scheduled_settle = None;
         if target == RolePower::On {
-            let preset = self.begin_wake(role, now, &mut actions);
+            let preset = self.begin_wake(role, now, &mut actions) || keep_preset;
             scheduled_settle = Some((
                 now + Duration::from_millis(self.config.timing.takeover_settle_ms),
                 role.into(),

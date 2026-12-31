@@ -25,6 +25,9 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+#[path = "show_tests.rs"]
+mod show_tests;
+
 type Answer = Result<PressResult, PressError>;
 
 struct Rig {
