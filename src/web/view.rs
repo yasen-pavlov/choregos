@@ -344,6 +344,11 @@ const REASONS: &[(&str, ReasonGroup, &str)] = &[
         "The takeover settle delay elapsed; any needed source selection and preset were issued.",
     ),
     (
+        "show_stream_path",
+        ReasonGroup::Takeover,
+        "After a machine-API show the role registered on the bus again without announcing itself; Choregos told it once more that it is the selected source (Set Stream Path).",
+    ),
+    (
         "off_timer_expired",
         ReasonGroup::Timer,
         "The off timer ran out with no role on, so TV off and receiver off were issued.",
@@ -1470,6 +1475,7 @@ username = "admin"
             ("standby_unconfirmed", Standby),
             ("standby_target_absent", Standby),
             ("takeover_settled", Takeover),
+            ("show_stream_path", Takeover),
             ("off_timer_expired", Timer),
             ("identity_lost", Identity),
             ("conflict", Identity),
@@ -1490,7 +1496,7 @@ username = "admin"
             ("startup_source_ignored", Service),
             ("sonos_volume", Other),
         ];
-        assert_eq!(literals.len(), 43);
+        assert_eq!(literals.len(), 44);
         for (literal, group) in literals {
             assert_eq!(reason_group(literal), group, "{literal}");
             let sentence = reason_sentence(literal).unwrap_or_else(|| panic!("{literal}"));

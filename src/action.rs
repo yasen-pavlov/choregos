@@ -73,6 +73,7 @@ pub enum TimerKind {
     Warmup,
     DriftGrace,
     ConsoleBoot,
+    StreamPath,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]

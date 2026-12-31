@@ -10,7 +10,7 @@ pub(super) const RESYNC_WINDOW: Duration = Duration::from_secs(5);
 const LATE_REPEATS: u8 = 3;
 
 impl Engine {
-    fn probe_policy(&self, role: &str) -> Option<(StartWake, Duration)> {
+    pub(super) fn probe_policy(&self, role: &str) -> Option<(StartWake, Duration)> {
         let probe = self
             .config
             .device
@@ -46,6 +46,9 @@ impl Engine {
         sample: ConsoleState,
         at: DateTime<Utc>,
     ) -> Vec<Action> {
+        if sample == ConsoleState::Standby {
+            self.close_stream_path_for(role);
+        }
         let probe_sent_at = self
             .now
             .checked_sub((self.wall - at).to_std().unwrap_or_default());
@@ -426,20 +429,7 @@ impl Engine {
     }
 
     fn reassert_source(&self, active: &str, actions: &mut Vec<Action>) {
-        if let Some(physical) = self
-            .identity
-            .roles
-            .get(active)
-            .and_then(|la| self.bus.entries.get(la))
-            .filter(|entry| entry.verified)
-            .and_then(|entry| entry.physical)
-        {
-            let [hi, lo] = physical.to_be_bytes();
-            actions.push(Action::CecSend {
-                to: 15,
-                data: vec![crate::cec::opcode::SET_STREAM_PATH, hi, lo],
-            });
-        }
+        actions.extend(self.stream_path_action(active));
         if self.config.receiver.select_source
             && !self
                 .settle

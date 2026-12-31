@@ -48,7 +48,7 @@ Decision
   role / from / to / reason / actions / would   unchanged
   trigger       {"kind":"frame","from":u8,"to":u8,"data":"HEX"}
               | {"kind":"command","command":<Command with kind and optional data>}
-              | {"kind":"timer","name":"room_off"|"takeover_settle"|"presence"|"standby_verification"|"warmup"|"drift_grace"|"console_boot"}
+              | {"kind":"timer","name":"room_off"|"takeover_settle"|"presence"|"standby_verification"|"warmup"|"drift_grace"|"console_boot"|"stream_path"}
               | {"kind":"service","name":"started"|"migrated"}
               | {"kind":"observation","source":"ha"|"tv_direct"|"denon"|"ps5"}
   parent        Option<id>   for takeover_settled follow-ups

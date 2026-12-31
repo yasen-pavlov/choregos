@@ -728,6 +728,9 @@ pub(crate) fn headline(decision: &DecisionView, snapshot: &Snapshot) -> String {
             format!("{who}'s early start withdrawn")
         }
         (ReasonGroup::Standby, _) => format!("{who} went to standby"),
+        (ReasonGroup::Takeover, "show_stream_path") => {
+            format!("{who} told again that it is the selected source")
+        }
         (ReasonGroup::Takeover, _) => format!("{who} take-over settled"),
         (ReasonGroup::Timer, _) => "Off timer expired".to_owned(),
         (ReasonGroup::Identity, "identity_lost") => format!("{who} lost its device"),
@@ -781,7 +784,7 @@ pub(crate) fn rule_sentence(group: ReasonGroup) -> &'static str {
             "The role turned off; if it was the active one the off timer starts."
         }
         ReasonGroup::Takeover => {
-            "The settle delay elapsed; source and preset were issued if needed."
+            "A follow-up of a wake: after the settle delay the source and preset are issued if needed; after a machine-API show the role is also told that it is the selected source until it announces itself."
         }
         ReasonGroup::Timer => {
             "No role came back on before the off timer ran out → turn the TV and the receiver off."
@@ -1405,6 +1408,14 @@ mod tests {
             ..row(4, Some("console"), vec![])
         };
         assert_eq!(headline(&settled), "Console take-over settled");
+        let told = DecisionView {
+            reason: "show_stream_path".to_owned(),
+            ..settled.clone()
+        };
+        assert_eq!(
+            headline(&told),
+            "Console told again that it is the selected source"
+        );
         let timer = DecisionView {
             reason: "off_timer_expired".to_owned(),
             trigger: Trigger::Timer {

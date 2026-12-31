@@ -2,14 +2,30 @@
 
 Deviations from DESIGN.md agreed in review. Newest first.
 
+## 2026-12-31 — Send Set Stream Path for an accepted show
+
+- A network-woken console did not announce on its own. With its receiver
+  input selected, it answered Set Stream Path (`86`) with Active Source (`82`)
+  in 120 ms; putting it into rest then produced Inactive Source (`9D`).
+- Append `86` to the show's settle actions after the input and preset. The
+  first broadcast may reach the bus before the receiver has changed input,
+  so a matching address report can re-arm it after 1.5 quiet seconds.
+  This lets a retry through a two-second registration cycle. Stop when the
+  console announces or the probe reports standby (not unreachable), after
+  three broadcasts, or when the show is no longer current. The probe
+  remains the sleep backstop.
+- State files containing retry decisions with the `stream_path` timer cannot
+  be read by the previous release. Restore the state backup before rollback.
+
 ## 2026-12-31 — Show an awake, probed role without waiting for CEC
 
 - `show` is only for configured roles with a power probe. Require a fresh awake
   reading and a verified CEC address; never wake the selected device. A caller
   can wake it separately and request `show` once it answers the probe.
-- Reuse the normal takeover and receiver settle. Send no Set Stream Path
-  (`86`): in one earlier check with the room off, it did not make the awake
-  console announce or select itself.
+- Reuse the normal takeover and receiver settle. The first release did not
+  send Set Stream Path (`86`): an earlier check with the room off did not
+  make the awake console announce. The later selected-input test above
+  supersedes that decision.
 - An explicit order outranks probe-based start ordering. Clear the selected
   role's start episode after the takeover so later announcements are ordinary
   On signals, including a real wake after that role went Off. Take an On-to-On
